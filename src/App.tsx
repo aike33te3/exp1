@@ -1,5 +1,6 @@
 import React, { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   BookOpen,
   CalendarClock,
   Coffee,
@@ -14,6 +15,7 @@ import {
   PanelRight,
   Receipt,
   Redo2,
+  Save,
   Settings,
   Sun,
   Table2,
@@ -53,6 +55,13 @@ import type {
 } from './types/stageflow';
 import { validateProjectBundle } from './utils/calculations';
 import { downloadTextFile } from './utils/exporters';
+import {
+  createEmptyHistory,
+  pushUndoSnapshot,
+  stepRedo,
+  stepUndo,
+  type UndoHistoryState,
+} from './utils/saveManager';
 
 const StagePlotEditor = lazy(() =>
   import('./components/StagePlotEditor').then((m) => ({ default: m.StagePlotEditor }))
@@ -92,11 +101,11 @@ export default function App() {
   const [activeProject, setActiveProject] = useState<StageFlowProject | null>(null);
   const [libraries, setLibraries] = useState<LibraryItem[]>([]);
   const [activeModule, setActiveModule] = useState<ModuleId>('home');
-  const [saveState, setSaveState] = useState<'saved' | 'saving'>('saved');
+  const [saveState, setSaveState] = useState<'saved' | 'saving' | 'dirty' | 'error'>('saved');
+  const [saveErrorMsg, setSaveErrorMsg] = useState<string | null>(null);
 
-  // Undo / Redo stacks
-  const [undoStack, setUndoStack] = useState<StageFlowProject[]>([]);
-  const [redoStack, setRedoStack] = useState<StageFlowProject[]>([]);
+  // Coalesced Undo / Redo history
+  const [history, setHistory] = useState<UndoHistoryState<StageFlowProject>>(() => createEmptyHistory());
 
   // Selection states shared with RightInspector
   const [selectedStageShapeIds, setSelectedStageShapeIds] = useState<string[]>([]);
@@ -110,6 +119,22 @@ export default function App() {
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const saveTimerRef = useRef<number | null>(null);
+  const activeProjectRef = useRef<StageFlowProject | null>(null);
+  const pendingSaveRef = useRef<{ project: StageFlowProject; revisionSummary?: string } | null>(null);
+  const autosaveEnabledRef = useRef<boolean>(true);
+  const activeModuleRef = useRef<ModuleId>('home');
+
+  useEffect(() => {
+    activeProjectRef.current = activeProject;
+  }, [activeProject]);
+
+  useEffect(() => {
+    autosaveEnabledRef.current = settings.autosaveEnabled;
+  }, [settings.autosaveEnabled]);
+
+  useEffect(() => {
+    activeModuleRef.current = activeModule;
+  }, [activeModule]);
 
   const loadWorkspace = useCallback(async () => {
     const data = await initializeDatabaseIfEmpty();
@@ -119,6 +144,10 @@ export default function App() {
     const preferred =
       data.projects.find((p) => p.id === data.settings.lastActiveProjectId) ?? data.projects[0];
     setActiveProject(preferred);
+    activeProjectRef.current = preferred;
+    setHistory(createEmptyHistory());
+    setSaveState('saved');
+    setSaveErrorMsg(null);
     setLoading(false);
   }, []);
 
@@ -147,56 +176,129 @@ export default function App() {
     await db.settings.put(next);
   };
 
+  const flushPendingSave = useCallback(async () => {
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    const pending = pendingSaveRef.current;
+    if (!pending) return;
+
+    setSaveState('saving');
+    setSaveErrorMsg(null);
+    try {
+      const saved = await saveProjectToDB(pending.project);
+      if (pending.revisionSummary) {
+        await saveProjectRevision(saved, pending.revisionSummary);
+      }
+      pendingSaveRef.current = null;
+      setSaveState('saved');
+      setProjects((list) => list.map((p) => (p.id === saved.id ? saved : p)));
+    } catch (err) {
+      setSaveState('error');
+      setSaveErrorMsg(err instanceof Error ? err.message : 'Error al escribir en IndexedDB');
+    }
+  }, []);
+
+  // Flush pending saves when tab hides or page closes
+  useEffect(() => {
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden' && pendingSaveRef.current) {
+        void flushPendingSave();
+      }
+    };
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (pendingSaveRef.current) {
+        void flushPendingSave();
+        if (!autosaveEnabledRef.current) {
+          e.preventDefault();
+          e.returnValue = '';
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+    };
+  }, [flushPendingSave]);
+
   const updateActiveProject = useCallback(
     (next: StageFlowProject, revisionSummary?: string) => {
-      setActiveProject((prev) => {
-        if (prev) {
-          setUndoStack((stack) => [...stack.slice(-39), prev]);
-          setRedoStack([]);
-        }
-        return { ...next, updatedAt: Date.now() };
-      });
+      const prev = activeProjectRef.current;
+      const stamped: StageFlowProject = { ...next, updatedAt: Date.now() };
+      activeProjectRef.current = stamped;
 
-      setProjects((list) =>
-        list.map((p) => (p.id === next.id ? { ...next, updatedAt: Date.now() } : p))
-      );
+      if (prev && prev.id === stamped.id) {
+        const coalesceKey = revisionSummary ? undefined : `${activeModuleRef.current}`;
+        setHistory((h) => pushUndoSnapshot(h, prev, Date.now(), coalesceKey));
+      }
 
-      setSaveState('saving');
+      setActiveProject(stamped);
+      setProjects((list) => list.map((p) => (p.id === stamped.id ? stamped : p)));
+      pendingSaveRef.current = { project: stamped, revisionSummary };
+      setSaveErrorMsg(null);
+
       if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = window.setTimeout(async () => {
-        const saved = await saveProjectToDB(next);
-        if (revisionSummary) {
-          await saveProjectRevision(saved, revisionSummary);
-        }
-        setSaveState('saved');
-      }, 300);
+
+      if (autosaveEnabledRef.current || Boolean(revisionSummary)) {
+        setSaveState('saving');
+        saveTimerRef.current = window.setTimeout(() => {
+          void flushPendingSave();
+        }, 350);
+      } else {
+        setSaveState('dirty');
+      }
     },
-    []
+    [flushPendingSave]
   );
 
   const handleUndo = useCallback(() => {
-    if (undoStack.length === 0 || !activeProject) return;
-    const previous = undoStack[undoStack.length - 1];
-    setUndoStack((s) => s.slice(0, -1));
-    setRedoStack((s) => [...s, activeProject]);
-    setActiveProject(previous);
-    setProjects((list) => list.map((p) => (p.id === previous.id ? previous : p)));
-    saveProjectToDB(previous);
-  }, [undoStack, activeProject]);
+    const current = activeProjectRef.current;
+    if (!current) return;
+    const { history: nextHistory, restored } = stepUndo(history, current);
+    if (!restored) return;
+    setHistory(nextHistory);
+    activeProjectRef.current = restored;
+    setActiveProject(restored);
+    setProjects((list) => list.map((p) => (p.id === restored.id ? restored : p)));
+    pendingSaveRef.current = { project: restored };
+    if (autosaveEnabledRef.current) {
+      void flushPendingSave();
+    } else {
+      setSaveState('dirty');
+    }
+  }, [history, flushPendingSave]);
 
   const handleRedo = useCallback(() => {
-    if (redoStack.length === 0 || !activeProject) return;
-    const next = redoStack[redoStack.length - 1];
-    setRedoStack((s) => s.slice(0, -1));
-    setUndoStack((s) => [...s, activeProject]);
-    setActiveProject(next);
-    setProjects((list) => list.map((p) => (p.id === next.id ? next : p)));
-    saveProjectToDB(next);
-  }, [redoStack, activeProject]);
+    const current = activeProjectRef.current;
+    if (!current) return;
+    const { history: nextHistory, restored } = stepRedo(history, current);
+    if (!restored) return;
+    setHistory(nextHistory);
+    activeProjectRef.current = restored;
+    setActiveProject(restored);
+    setProjects((list) => list.map((p) => (p.id === restored.id ? restored : p)));
+    pendingSaveRef.current = { project: restored };
+    if (autosaveEnabledRef.current) {
+      void flushPendingSave();
+    } else {
+      setSaveState('dirty');
+    }
+  }, [history, flushPendingSave]);
 
-  // Global keyboard shortcuts Ctrl+Z / Ctrl+Y
+  // Global keyboard shortcuts Ctrl+Z / Ctrl+Y / Ctrl+S
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        if (!pendingSaveRef.current && activeProjectRef.current) {
+          pendingSaveRef.current = { project: activeProjectRef.current };
+        }
+        void flushPendingSave();
+        return;
+      }
       const target = e.target as HTMLElement | null;
       const isInput = target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName);
       if (isInput) return;
@@ -211,14 +313,17 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleUndo, handleRedo]);
+  }, [handleUndo, handleRedo, flushPendingSave]);
 
   const handleOpenProject = async (id: string) => {
+    await flushPendingSave();
     const target = projects.find((p) => p.id === id);
     if (!target) return;
+    activeProjectRef.current = target;
     setActiveProject(target);
-    setUndoStack([]);
-    setRedoStack([]);
+    setHistory(createEmptyHistory());
+    setSaveState('saved');
+    setSaveErrorMsg(null);
     setSelectedStageShapeIds([]);
     setSelectedStageConnId(null);
     setSelectedDiagramNodeId(null);
@@ -227,14 +332,16 @@ export default function App() {
   };
 
   const handleCreateFromTemplate = async (templateId: string) => {
+    await flushPendingSave();
     const tpl = PROJECT_TEMPLATES.find((t) => t.id === templateId) ?? PROJECT_TEMPLATES[0];
     const newProj = tpl.build();
     await db.projects.put(newProj);
     await saveProjectRevision(newProj, `Creado desde plantilla: ${tpl.name}`);
     setProjects((prev) => [newProj, ...prev]);
+    activeProjectRef.current = newProj;
     setActiveProject(newProj);
-    setUndoStack([]);
-    setRedoStack([]);
+    setHistory(createEmptyHistory());
+    setSaveState('saved');
     await persistSettings({ ...settings, lastActiveProjectId: newProj.id });
     setActiveModule('projects');
     showToast(`Proyecto "${newProj.metadata.showName}" creado.`);
@@ -370,9 +477,30 @@ export default function App() {
             ))}
           </select>
 
-          <span className="hidden md:inline text-[11px] text-neutral-500 dark:text-neutral-400 whitespace-nowrap">
-            {saveState === 'saving' ? T.saving : T.saved}
-          </span>
+          {saveState === 'error' ? (
+            <button
+              type="button"
+              onClick={() => void flushPendingSave()}
+              title={saveErrorMsg || T.saveError}
+              className="hidden md:flex items-center gap-1 rounded border border-red-500/40 bg-red-500/10 px-2 py-0.5 text-[11px] text-red-400 hover:bg-red-500/20 whitespace-nowrap"
+            >
+              <AlertTriangle className="w-3 h-3" />
+              <span>{T.retrySave}</span>
+            </button>
+          ) : saveState === 'dirty' ? (
+            <button
+              type="button"
+              onClick={() => void flushPendingSave()}
+              className="hidden md:flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[11px] text-amber-400 hover:bg-amber-500/20 whitespace-nowrap"
+            >
+              <Save className="w-3 h-3" />
+              <span>{T.saveNow}</span>
+            </button>
+          ) : (
+            <span className="hidden md:inline text-[11px] text-neutral-500 dark:text-neutral-400 whitespace-nowrap">
+              {saveState === 'saving' ? T.saving : T.saved}
+            </span>
+          )}
 
           {!isOnline && (
             <span className="hidden lg:flex items-center gap-1 text-[11px] text-amber-500 whitespace-nowrap">
@@ -385,7 +513,7 @@ export default function App() {
           <button
             type="button"
             onClick={handleUndo}
-            disabled={undoStack.length === 0}
+            disabled={history.undoStack.length === 0}
             title={T.undo}
             aria-label={T.undo}
             className="p-1.5 rounded border border-transparent hover:border-neutral-300 dark:hover:border-neutral-700 disabled:opacity-35"
@@ -395,7 +523,7 @@ export default function App() {
           <button
             type="button"
             onClick={handleRedo}
-            disabled={redoStack.length === 0}
+            disabled={history.redoStack.length === 0}
             title={T.redo}
             aria-label={T.redo}
             className="p-1.5 rounded border border-transparent hover:border-neutral-300 dark:hover:border-neutral-700 disabled:opacity-35"
@@ -584,6 +712,7 @@ export default function App() {
               <DiagramEditor
                 diagrams={activeProject.diagrams}
                 activeDiagramId={activeProject.activeDiagramId}
+                libraryItems={libraries}
                 lang={lang}
                 selectedNodeId={selectedDiagramNodeId}
                 selectedEdgeId={selectedDiagramEdgeId}
@@ -744,9 +873,23 @@ export default function App() {
                   <option value="en">English</option>
                 </select>
               </label>
+              <label className="flex items-center justify-between pt-1">
+                <span>Guardado automático en IndexedDB</span>
+                <input
+                  type="checkbox"
+                  checked={settings.autosaveEnabled}
+                  onChange={(e) => {
+                    const nextAutosave = e.target.checked;
+                    void persistSettings({ ...settings, autosaveEnabled: nextAutosave });
+                    if (nextAutosave && pendingSaveRef.current) {
+                      void flushPendingSave();
+                    }
+                  }}
+                />
+              </label>
             </div>
             <div className="pt-3 border-t border-neutral-200 dark:border-neutral-800 text-[11px] text-neutral-500">
-              Todos los datos se almacenan localmente en IndexedDB (sin servidores externos ni cuentas obligatorias).
+              Todos los datos se almacenan localmente en IndexedDB (sin servidores externos ni cuentas obligatorias). Usa Ctrl+S para forzar guardado manual.
             </div>
           </div>
         </div>

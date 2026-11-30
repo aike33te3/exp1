@@ -8,6 +8,7 @@ import type {
   SignalCategory,
   StageFlowProject,
 } from '../types/stageflow';
+import { validateAndNormalizeProjectBundle } from './projectMigrations';
 
 export function calculateMaterialPending(neededQty: number, availableQty: number): number {
   const needed = Number.isFinite(neededQty) ? Math.max(0, neededQty) : 0;
@@ -130,14 +131,19 @@ export function detectInputListIssues(rows: InputChannelRow[]): InputListValidat
   };
 }
 
+export type PortCompatibilityStatus = 'compatible' | 'adapter' | 'incompatible';
+
 export interface PortCompatibilityResult {
   compatible: boolean;
+  status: PortCompatibilityStatus;
   severity: 'ok' | 'warning' | 'error';
+  statusLabel: 'Compatible' | 'Requiere adaptador' | 'Incompatible';
   message: string;
 }
 
-const DIGITAL_PROTOCOLS = new Set<ConnectorType>(['Dante', 'AES50', 'AES/EBU', 'ADAT', 'Ethernet', 'USB']);
-const ANALOG_AUDIO = new Set<ConnectorType>(['XLR', 'TRS', 'TS', 'RCA']);
+const DIGITAL_PROTOCOLS = new Set<ConnectorType>(['Dante', 'AES50', 'AES/EBU', 'ADAT', 'USB']);
+const ANALOG_BALANCED = new Set<ConnectorType>(['XLR', 'TRS']);
+const ANALOG_UNBALANCED = new Set<ConnectorType>(['TS', 'RCA']);
 const POWER_ONLY = new Set<ConnectorType>(['Alimentación eléctrica']);
 
 export function checkPortCompatibility(
@@ -147,7 +153,9 @@ export function checkPortCompatibility(
   if (!sourcePort || !targetPort) {
     return {
       compatible: false,
+      status: 'adapter',
       severity: 'warning',
+      statusLabel: 'Requiere adaptador',
       message: 'Puerto de origen o destino no encontrado en el bloque.',
     };
   }
@@ -155,7 +163,9 @@ export function checkPortCompatibility(
   if (sourcePort.direction === 'in' && targetPort.direction === 'in') {
     return {
       compatible: false,
+      status: 'incompatible',
       severity: 'error',
+      statusLabel: 'Incompatible',
       message: `Incompatibilidad de dirección: ambos puertos (${sourcePort.name} y ${targetPort.name}) son entradas (IN).`,
     };
   }
@@ -163,7 +173,9 @@ export function checkPortCompatibility(
   if (sourcePort.direction === 'out' && targetPort.direction === 'out') {
     return {
       compatible: false,
+      status: 'incompatible',
       severity: 'error',
+      statusLabel: 'Incompatible',
       message: `Incompatibilidad de dirección: ambos puertos (${sourcePort.name} y ${targetPort.name}) son salidas (OUT).`,
     };
   }
@@ -172,69 +184,154 @@ export function checkPortCompatibility(
   const tType = targetPort.connectorType;
 
   if (sType === 'Personalizado' || tType === 'Personalizado') {
-    return { compatible: true, severity: 'ok', message: 'Conexión personalizada.' };
+    return {
+      compatible: true,
+      status: 'compatible',
+      severity: 'ok',
+      statusLabel: 'Compatible',
+      message: 'Conexión personalizada.',
+    };
   }
 
   if (POWER_ONLY.has(sType) !== POWER_ONLY.has(tType)) {
     return {
       compatible: false,
+      status: 'incompatible',
       severity: 'error',
+      statusLabel: 'Incompatible',
       message: `Peligro / Incompatibilidad crítica: no se puede conectar ${sType} con ${tType}.`,
     };
   }
 
-  if (sType === 'Speakon' && tType !== 'Speakon') {
+  if ((sType === 'Speakon') !== (tType === 'Speakon')) {
     return {
       compatible: false,
+      status: 'incompatible',
       severity: 'error',
-      message: `Incompatibilidad de señal de potencia: Speakon requiere puerto Speakon (destino es ${tType}).`,
-    };
-  }
-
-  if (tType === 'Speakon' && sType !== 'Speakon') {
-    return {
-      compatible: false,
-      severity: 'error',
-      message: `Incompatibilidad de señal de potencia: puerto Speakon no admite entrada directa desde ${sType}.`,
+      statusLabel: 'Incompatible',
+      message: `Incompatibilidad de señal de potencia: Speakon no es compatible con ${sType === 'Speakon' ? tType : sType}.`,
     };
   }
 
   if (sType === tType) {
-    return { compatible: true, severity: 'ok', message: `Conexión directa ${sType}.` };
-  }
-
-  // Compatible with adapter / standard pairing
-  if (ANALOG_AUDIO.has(sType) && ANALOG_AUDIO.has(tType)) {
     return {
       compatible: true,
-      severity: 'warning',
-      message: `Tipos analógicos distintos (${sType} → ${tType}): requiere adaptador o cable híbrido.`,
+      status: 'compatible',
+      severity: 'ok',
+      statusLabel: 'Compatible',
+      message: `Conexión directa ${sType}.`,
     };
   }
 
+  // Dante <-> Ethernet is standard Gigabit transport
   if (
     (sType === 'Dante' && tType === 'Ethernet') ||
     (sType === 'Ethernet' && tType === 'Dante')
   ) {
     return {
       compatible: true,
+      status: 'compatible',
       severity: 'ok',
+      statusLabel: 'Compatible',
       message: 'Compatible mediante red Gigabit Ethernet (Dante).',
     };
   }
 
+  // Network / Dante <-> Fiber requires media converter / SFP
+  if (
+    ((sType === 'Ethernet' || sType === 'Dante') && tType === 'Fibra óptica') ||
+    (sType === 'Fibra óptica' && (tType === 'Ethernet' || tType === 'Dante'))
+  ) {
+    return {
+      compatible: true,
+      status: 'adapter',
+      severity: 'warning',
+      statusLabel: 'Requiere adaptador',
+      message: `${sType} → ${tType}: requiere conversor de medios / módulo SFP.`,
+    };
+  }
+
+  // DMX <-> Ethernet (Art-Net / sACN node)
+  if (
+    (sType === 'DMX' && tType === 'Ethernet') ||
+    (sType === 'Ethernet' && tType === 'DMX')
+  ) {
+    return {
+      compatible: true,
+      status: 'adapter',
+      severity: 'warning',
+      statusLabel: 'Requiere adaptador',
+      message: `${sType} ↔ ${tType}: requiere nodo Art-Net / sACN.`,
+    };
+  }
+
+  // MIDI <-> USB
+  if (
+    (sType === 'MIDI' && tType === 'USB') ||
+    (sType === 'USB' && tType === 'MIDI')
+  ) {
+    return {
+      compatible: true,
+      status: 'adapter',
+      severity: 'warning',
+      statusLabel: 'Requiere adaptador',
+      message: `${sType} ↔ ${tType}: requiere interfaz USB-MIDI.`,
+    };
+  }
+
+  // Balanced analog <-> Balanced analog (XLR <-> TRS)
+  if (ANALOG_BALANCED.has(sType) && ANALOG_BALANCED.has(tType)) {
+    return {
+      compatible: true,
+      status: 'adapter',
+      severity: 'warning',
+      statusLabel: 'Requiere adaptador',
+      message: `Analógico balanceado (${sType} → ${tType}): requiere cable o adaptador XLR/TRS.`,
+    };
+  }
+
+  // Analog balanced <-> unbalanced (needs DI / transformer / impedance consideration)
+  if (
+    (ANALOG_BALANCED.has(sType) && ANALOG_UNBALANCED.has(tType)) ||
+    (ANALOG_UNBALANCED.has(sType) && ANALOG_BALANCED.has(tType))
+  ) {
+    return {
+      compatible: true,
+      status: 'adapter',
+      severity: 'warning',
+      statusLabel: 'Requiere adaptador',
+      message: `Balanceado vs no balanceado (${sType} → ${tType}): recomienda caja DI o adaptador de impedancia.`,
+    };
+  }
+
+  // Unbalanced <-> unbalanced (TS <-> RCA)
+  if (ANALOG_UNBALANCED.has(sType) && ANALOG_UNBALANCED.has(tType)) {
+    return {
+      compatible: true,
+      status: 'adapter',
+      severity: 'warning',
+      statusLabel: 'Requiere adaptador',
+      message: `Analógico no balanceado (${sType} → ${tType}): requiere adaptador RCA/Jack TS.`,
+    };
+  }
+
+  // Distinct digital audio protocols without format converter -> incompatible
   if (DIGITAL_PROTOCOLS.has(sType) && DIGITAL_PROTOCOLS.has(tType)) {
     return {
       compatible: false,
+      status: 'incompatible',
       severity: 'error',
-      message: `Protocolos digitales incompatibles (${sType} vs ${tType}): requiere conversor de formato.`,
+      statusLabel: 'Incompatible',
+      message: `Protocolos digitales incompatibles (${sType} vs ${tType}): requiere conversor de formato dedicado.`,
     };
   }
 
   return {
     compatible: false,
-    severity: 'warning',
-    message: `Conectores distintos (${sType} → ${tType}): revisa compatibilidad eléctrica y de señal.`,
+    status: 'incompatible',
+    severity: 'error',
+    statusLabel: 'Incompatible',
+    message: `Conectores incompatibles (${sType} → ${tType}): señales eléctrica o protocolariamente distintas.`,
   };
 }
 
@@ -358,18 +455,5 @@ export function nextAvailableChannel(rows: InputChannelRow[]): string {
 }
 
 export function validateProjectBundle(raw: unknown): { valid: boolean; error?: string; project?: StageFlowProject } {
-  if (!raw || typeof raw !== 'object') {
-    return { valid: false, error: 'El archivo no contiene un objeto JSON válido.' };
-  }
-  const obj = raw as Partial<StageFlowProject>;
-  if (!obj.id || !obj.metadata || typeof obj.metadata.showName !== 'string') {
-    return { valid: false, error: 'Faltan campos obligatorios del proyecto (id o metadata.showName).' };
-  }
-  if (!obj.stagePlot || !Array.isArray(obj.stagePlot.shapes)) {
-    return { valid: false, error: 'Estructura de Stage Plot inválida.' };
-  }
-  if (!Array.isArray(obj.inputList)) {
-    return { valid: false, error: 'Estructura de Input List inválida.' };
-  }
-  return { valid: true, project: obj as StageFlowProject };
+  return validateAndNormalizeProjectBundle(raw);
 }

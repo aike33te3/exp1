@@ -66,6 +66,7 @@ export interface StageShape {
   width: number; // meters
   height: number; // meters
   rotation: number; // degrees
+  sides?: number; // polygon side count (default 6)
   fill: string;
   stroke: string;
   strokeWidth: number;
@@ -79,6 +80,7 @@ export interface StageShape {
   imageDataUrl?: string;
   linkedChannelIds?: string[];
   notes?: string;
+  customProps?: Record<string, string>;
 }
 
 export interface StageConnection {
@@ -92,6 +94,11 @@ export interface StageConnection {
   color: string;
   isArrow?: boolean;
   dashed?: boolean;
+  channel?: string;
+  lengthMeters?: number;
+  direction?: 'uni' | 'bi';
+  notes?: string;
+  curveOffset?: number;
 }
 
 export interface StageLayer {
@@ -152,6 +159,8 @@ export interface PortDef {
   direction: PortDirection;
   connectorType: ConnectorType;
   signalType: SignalCategory;
+  notes?: string;
+  customProperties?: Record<string, string>;
 }
 
 export type DiagramNodeKind =
@@ -414,6 +423,7 @@ export interface LibraryItem {
 // --- FULL PROJECT ---
 export interface StageFlowProject {
   id: string;
+  schemaVersion?: number;
   templateId?: string;
   createdAt: number;
   updatedAt: number;
@@ -448,4 +458,5 @@ export interface AppSettings {
   defaultExportLanguage: ExportLanguage;
   autosaveEnabled: boolean;
   lastActiveProjectId?: string;
+  lastSavedAt?: number;
 }

@@ -24,7 +24,9 @@ import {
   AlignHorizontalJustifyStart,
   AlignVerticalJustifyStart,
   BookmarkPlus,
+  Copy,
   Download,
+  FilePlus2,
   Plus,
   Trash2,
 } from 'lucide-react';
@@ -41,8 +43,18 @@ import type {
   PortDef,
   UILanguage,
 } from '../types/stageflow';
-import { checkPortCompatibility, inferSignalCategory } from '../utils/calculations';
-import { downloadBlob, downloadTextFile, renderDiagramOffscreenPNG } from '../utils/exporters';
+import {
+  checkPortCompatibility,
+  inferSignalCategory,
+  type PortCompatibilityStatus,
+} from '../utils/calculations';
+import {
+  buildDiagramSVG,
+  downloadBlob,
+  downloadTextFile,
+  exportDiagramToPDF,
+  renderDiagramOffscreenPNG,
+} from '../utils/exporters';
 
 const CONNECTOR_COLORS: Record<ConnectorType, string> = {
   XLR: '#f59e0b',
@@ -63,7 +75,7 @@ const CONNECTOR_COLORS: Record<ConnectorType, string> = {
   Personalizado: '#94a3b8',
 };
 
-const EquipmentBlockNode: React.FC<NodeProps<Node<DiagramNodeData>>> = ({ data, selected }) => {
+const EquipmentBlockNode = React.memo<NodeProps<Node<DiagramNodeData>>>(({ data, selected }) => {
   const isCircle = data.kind === 'circle';
   const ports = data.ports || [];
   const leftPorts = ports.filter((p) => p.direction === 'in');
@@ -123,9 +135,9 @@ const EquipmentBlockNode: React.FC<NodeProps<Node<DiagramNodeData>>> = ({ data, 
       </div>
     </div>
   );
-};
+});
 
-const SignalCableEdge: React.FC<EdgeProps<Edge<DiagramEdgeData>>> = ({
+const SignalCableEdge = React.memo<EdgeProps<Edge<DiagramEdgeData>>>(({
   id,
   sourceX,
   sourceY,
@@ -145,8 +157,20 @@ const SignalCableEdge: React.FC<EdgeProps<Edge<DiagramEdgeData>>> = ({
     targetPosition,
   });
 
-  const color = selected ? '#f59e0b' : data?.color || '#14b8a6';
-  const labelText = [data?.label, data?.cableType, data?.channel ? `CH ${data.channel}` : '']
+  const compatStatus = (data as DiagramEdgeData & { _compatStatus?: PortCompatibilityStatus })?._compatStatus;
+  const baseColor =
+    compatStatus === 'incompatible'
+      ? '#ef4444'
+      : compatStatus === 'adapter'
+      ? '#f59e0b'
+      : data?.color || '#14b8a6';
+  const color = selected ? '#fbbf24' : baseColor;
+  const labelText = [
+    data?.label,
+    data?.cableType,
+    data?.channel ? `CH ${data.channel}` : '',
+    compatStatus === 'adapter' ? 'ADAPT.' : compatStatus === 'incompatible' ? 'ERR' : '',
+  ]
     .filter(Boolean)
     .join(' · ');
 
@@ -155,7 +179,11 @@ const SignalCableEdge: React.FC<EdgeProps<Edge<DiagramEdgeData>>> = ({
       <BaseEdge
         id={id}
         path={edgePath}
-        style={{ stroke: color, strokeWidth: selected ? 3 : 2 }}
+        style={{
+          stroke: color,
+          strokeWidth: selected ? 3 : 2.1,
+          strokeDasharray: compatStatus === 'adapter' ? '6 3' : undefined,
+        }}
       />
       {labelText && (
         <EdgeLabelRenderer>
@@ -165,7 +193,7 @@ const SignalCableEdge: React.FC<EdgeProps<Edge<DiagramEdgeData>>> = ({
               borderColor: color,
               zIndex: 10,
             }}
-            className="nodrag nopan pointer-events-auto absolute max-w-[175px] truncate rounded border bg-[#141619]/95 px-1.5 py-0.5 text-[10px] font-mono text-neutral-200 shadow"
+            className="nodrag nopan pointer-events-auto absolute max-w-[205px] truncate rounded border bg-[#141619]/95 px-1.5 py-0.5 text-[10px] font-mono text-neutral-200 shadow"
           >
             {labelText}
           </div>
@@ -173,7 +201,7 @@ const SignalCableEdge: React.FC<EdgeProps<Edge<DiagramEdgeData>>> = ({
       )}
     </>
   );
-};
+});
 
 const NODE_TYPES = { equipmentBlock: EquipmentBlockNode };
 const EDGE_TYPES = { signalCable: SignalCableEdge };
@@ -181,6 +209,7 @@ const EDGE_TYPES = { signalCable: SignalCableEdge };
 interface DiagramEditorProps {
   diagrams: DiagramDocument[];
   activeDiagramId: string;
+  libraryItems: LibraryItem[];
   lang: UILanguage;
   selectedNodeId: string | null;
   selectedEdgeId: string | null;
@@ -192,6 +221,13 @@ interface DiagramEditorProps {
 }
 
 const NODE_PRESETS: { kind: DiagramNodeKind; label: string; color: string; border: string; ports: Omit<PortDef, 'id'>[] }[] = [
+  {
+    kind: 'block',
+    label: 'Bloque vacío',
+    color: '#1b1e23',
+    border: '#64748b',
+    ports: [],
+  },
   {
     kind: 'rect',
     label: 'Bloque / Cuadrado',
@@ -304,6 +340,7 @@ const NODE_PRESETS: { kind: DiagramNodeKind; label: string; color: string; borde
 export const DiagramEditor: React.FC<DiagramEditorProps> = ({
   diagrams,
   activeDiagramId,
+  libraryItems,
   lang,
   selectedNodeId,
   selectedEdgeId,
@@ -318,6 +355,19 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
     [diagrams, activeDiagramId]
   );
 
+  const compatibilityMap = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof checkPortCompatibility>>();
+    if (!activeDiagram) return map;
+    for (const edge of activeDiagram.edges) {
+      const src = activeDiagram.nodes.find((n) => n.id === edge.source);
+      const dst = activeDiagram.nodes.find((n) => n.id === edge.target);
+      const sp = src?.data.ports.find((p) => p.id === (edge.sourceHandle || edge.data.sourcePortId));
+      const tp = dst?.data.ports.find((p) => p.id === (edge.targetHandle || edge.data.targetPortId));
+      map.set(edge.id, checkPortCompatibility(sp, tp));
+    }
+    return map;
+  }, [activeDiagram]);
+
   const toFlowNodes = (recs: DiagramNodeRecord[]): Node<DiagramNodeData>[] =>
     recs.map((n) => ({
       id: n.id,
@@ -327,7 +377,10 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
       selected: n.id === selectedNodeId,
     }));
 
-  const toFlowEdges = (recs: DiagramEdgeRecord[]): Edge<DiagramEdgeData>[] =>
+  const toFlowEdges = (
+    recs: DiagramEdgeRecord[],
+    compat: Map<string, ReturnType<typeof checkPortCompatibility>>
+  ): Edge<DiagramEdgeData>[] =>
     recs.map((e) => ({
       id: e.id,
       type: 'signalCable',
@@ -335,7 +388,10 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
       target: e.target,
       sourceHandle: e.sourceHandle,
       targetHandle: e.targetHandle,
-      data: e.data,
+      data: {
+        ...e.data,
+        _compatStatus: compat.get(e.id)?.status ?? 'compatible',
+      } as DiagramEdgeData,
       selected: e.id === selectedEdgeId,
     }));
 
@@ -343,7 +399,7 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
     toFlowNodes(activeDiagram?.nodes ?? [])
   );
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge<DiagramEdgeData>>(
-    toFlowEdges(activeDiagram?.edges ?? [])
+    toFlowEdges(activeDiagram?.edges ?? [], compatibilityMap)
   );
 
   const [diagNameEdit, setDiagNameEdit] = useState(activeDiagram?.name ?? '');
@@ -352,9 +408,9 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
   useEffect(() => {
     if (!activeDiagram) return;
     setNodes(toFlowNodes(activeDiagram.nodes));
-    setEdges(toFlowEdges(activeDiagram.edges));
+    setEdges(toFlowEdges(activeDiagram.edges, compatibilityMap));
     setDiagNameEdit(activeDiagram.name);
-  }, [activeDiagram?.id, activeDiagram?.nodes, activeDiagram?.edges]);
+  }, [activeDiagram?.id, activeDiagram?.nodes, activeDiagram?.edges, selectedNodeId, selectedEdgeId, compatibilityMap]);
 
   const commitToParent = useCallback(
     (nextNodes: Node<DiagramNodeData>[], nextEdges: Edge<DiagramEdgeData>[]) => {
@@ -366,25 +422,29 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
           position: n.position,
           data: n.data,
         })),
-        edges: nextEdges.map((e) => ({
-          id: e.id,
-          source: e.source,
-          target: e.target,
-          sourceHandle: e.sourceHandle ?? undefined,
-          targetHandle: e.targetHandle ?? undefined,
-          data: (e.data ?? {
-            sourcePortId: e.sourceHandle || '',
-            targetPortId: e.targetHandle || '',
-            signalType: 'audio-line',
-            cableType: 'XLR',
-            channel: '',
-            lengthMeters: 5,
-            color: '#14b8a6',
-            direction: 'uni',
-            label: '',
-            notes: '',
-          }) as DiagramEdgeData,
-        })),
+        edges: nextEdges.map((e) => {
+          const cleanData = { ...(e.data || {}) } as DiagramEdgeData & { _compatStatus?: unknown };
+          delete cleanData._compatStatus;
+          return {
+            id: e.id,
+            source: e.source,
+            target: e.target,
+            sourceHandle: e.sourceHandle ?? undefined,
+            targetHandle: e.targetHandle ?? undefined,
+            data: {
+              sourcePortId: cleanData.sourcePortId ?? e.sourceHandle ?? '',
+              targetPortId: cleanData.targetPortId ?? e.targetHandle ?? '',
+              signalType: cleanData.signalType ?? 'audio-line',
+              cableType: cleanData.cableType ?? 'XLR',
+              channel: cleanData.channel ?? '',
+              lengthMeters: cleanData.lengthMeters ?? 5,
+              color: cleanData.color ?? '#14b8a6',
+              direction: cleanData.direction ?? 'uni',
+              label: cleanData.label ?? '',
+              notes: cleanData.notes ?? '',
+            },
+          };
+        }),
       };
       onChangeDiagrams(diagrams.map((d) => (d.id === updatedDiag.id ? updatedDiag : d)));
     },
@@ -429,7 +489,13 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
     [nodes, edges, setEdges, commitToParent, onSelectEdge, onSelectNode]
   );
 
-  const handleAddNodePreset = (preset: (typeof NODE_PRESETS)[number]) => {
+  const handleAddNodePreset = (preset: {
+    kind: DiagramNodeKind;
+    label: string;
+    color: string;
+    border: string;
+    ports: Omit<PortDef, 'id'>[];
+  }) => {
     const offset = (nodes.length % 5) * 40;
     const newNode: Node<DiagramNodeData> = {
       id: createUid('dnode'),
@@ -440,10 +506,36 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
         kind: preset.kind,
         description: '',
         width: preset.kind === 'circle' ? 150 : 220,
-        height: preset.kind === 'circle' ? 150 : 140,
+        height: preset.kind === 'circle' ? 150 : 120,
         color: preset.color,
         borderColor: preset.border,
         ports: preset.ports.map((p) => ({ ...p, id: createUid('port') })),
+      },
+    };
+    const nextNodes = [...nodes, newNode];
+    setNodes(nextNodes);
+    commitToParent(nextNodes, edges);
+    onSelectNode(newNode.id);
+    onSelectEdge(null);
+  };
+
+  const handleDuplicateSelectedNode = () => {
+    if (!selectedNodeId) return;
+    const orig = nodes.find((n) => n.id === selectedNodeId);
+    if (!orig) return;
+    const clonedPorts = orig.data.ports.map((p) => ({
+      ...p,
+      id: createUid('port'),
+      customProperties: p.customProperties ? { ...p.customProperties } : undefined,
+    }));
+    const newNode: Node<DiagramNodeData> = {
+      id: createUid('dnode'),
+      type: 'equipmentBlock',
+      position: { x: orig.position.x + 45, y: orig.position.y + 45 },
+      data: {
+        ...orig.data,
+        label: `${orig.data.label} (Copia)`,
+        ports: clonedPorts,
       },
     };
     const nextNodes = [...nodes, newNode];
@@ -459,6 +551,70 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
       name: `Diagrama ${diagrams.length + 1}`,
       nodes: [],
       edges: [],
+    };
+    onChangeDiagrams([...diagrams, newDiag], newDiag.id);
+    onSelectNode(null);
+    onSelectEdge(null);
+  };
+
+  const handleDeleteDiagram = () => {
+    if (diagrams.length <= 1 || !activeDiagram) return;
+    const remaining = diagrams.filter((d) => d.id !== activeDiagram.id);
+    onChangeDiagrams(remaining, remaining[0].id);
+    onSelectNode(null);
+    onSelectEdge(null);
+  };
+
+  const handleSaveDiagramAsTemplate = () => {
+    if (!activeDiagram) return;
+    onSaveBlockToLibrary({
+      category: 'Plantillas',
+      name: `Diagrama: ${activeDiagram.name}`,
+      notes: `${activeDiagram.nodes.length} bloques · ${activeDiagram.edges.length} conexiones`,
+      payload: structuredClone(activeDiagram),
+    });
+  };
+
+  const handleLoadTemplateFromLibrary = (item: LibraryItem) => {
+    const tpl = item.payload as Partial<DiagramDocument> | undefined;
+    if (!tpl || !Array.isArray(tpl.nodes)) return;
+    const idMap = new Map<string, string>();
+    const portMap = new Map<string, string>();
+    const newNodes: DiagramNodeRecord[] = tpl.nodes.map((n) => {
+      const nid = createUid('dnode');
+      idMap.set(n.id, nid);
+      return {
+        ...structuredClone(n),
+        id: nid,
+        data: {
+          ...structuredClone(n.data),
+          ports: (n.data.ports || []).map((p) => {
+            const pid = createUid('port');
+            portMap.set(p.id, pid);
+            return { ...structuredClone(p), id: pid };
+          }),
+        },
+      };
+    });
+    const newEdges: DiagramEdgeRecord[] = (tpl.edges || []).map((e) => ({
+      ...structuredClone(e),
+      id: createUid('edge'),
+      source: idMap.get(e.source) ?? e.source,
+      target: idMap.get(e.target) ?? e.target,
+      sourceHandle: e.sourceHandle ? portMap.get(e.sourceHandle) ?? e.sourceHandle : undefined,
+      targetHandle: e.targetHandle ? portMap.get(e.targetHandle) ?? e.targetHandle : undefined,
+      data: {
+        ...structuredClone(e.data),
+        sourcePortId: portMap.get(e.data.sourcePortId) ?? e.data.sourcePortId,
+        targetPortId: portMap.get(e.data.targetPortId) ?? e.data.targetPortId,
+      },
+    }));
+
+    const newDiag: DiagramDocument = {
+      id: createUid('diag'),
+      name: `${item.name.replace(/^Diagrama:\s*/i, '')} (Copia)`,
+      nodes: newNodes,
+      edges: newEdges,
     };
     onChangeDiagrams([...diagrams, newDiag], newDiag.id);
     onSelectNode(null);
@@ -500,20 +656,24 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
   };
 
   const compatibilityIssues = useMemo(() => {
-    if (!activeDiagram) return [];
-    const issues: { edgeId: string; severity: 'warning' | 'error'; message: string }[] = [];
-    for (const edge of activeDiagram.edges) {
-      const src = activeDiagram.nodes.find((n) => n.id === edge.source);
-      const dst = activeDiagram.nodes.find((n) => n.id === edge.target);
-      const sp = src?.data.ports.find((p) => p.id === (edge.sourceHandle || edge.data.sourcePortId));
-      const tp = dst?.data.ports.find((p) => p.id === (edge.targetHandle || edge.data.targetPortId));
-      const check = checkPortCompatibility(sp, tp);
-      if (check.severity !== 'ok') {
-        issues.push({ edgeId: edge.id, severity: check.severity, message: check.message });
+    const issues: { edgeId: string; status: PortCompatibilityStatus; message: string }[] = [];
+    for (const [edgeId, check] of compatibilityMap.entries()) {
+      if (check.status !== 'compatible') {
+        issues.push({ edgeId, status: check.status, message: check.message });
       }
     }
     return issues;
-  }, [activeDiagram]);
+  }, [compatibilityMap]);
+
+  const savedCustomBlocks = useMemo(
+    () => libraryItems.filter((i) => Array.isArray(i.ports) && i.ports.length > 0),
+    [libraryItems]
+  );
+
+  const savedDiagramTemplates = useMemo(
+    () => libraryItems.filter((i) => i.category === 'Plantillas' && Boolean(i.payload)),
+    [libraryItems]
+  );
 
   const handleExportPNG = async () => {
     if (!activeDiagram) return;
@@ -522,6 +682,17 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
     const res = await fetch(rendered.dataUrl);
     const blob = await res.blob();
     downloadBlob(blob, `${activeDiagram.name.replace(/\s+/g, '_')}.png`);
+  };
+
+  const handleExportSVG = () => {
+    if (!activeDiagram) return;
+    const svg = buildDiagramSVG(activeDiagram);
+    downloadTextFile(svg, `${activeDiagram.name.replace(/\s+/g, '_')}.svg`, 'image/svg+xml');
+  };
+
+  const handleExportPDF = async () => {
+    if (!activeDiagram) return;
+    await exportDiagramToPDF(activeDiagram);
   };
 
   const handleExportJSON = () => {
@@ -557,7 +728,7 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
                 diagrams.map((d) => (d.id === activeDiagram.id ? { ...d, name: diagNameEdit.trim() } : d))
               );
             }}
-            className="w-44 rounded border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#141619] px-2 py-1 text-xs"
+            className="w-40 rounded border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#141619] px-2 py-1 text-xs"
           />
           <button
             type="button"
@@ -567,41 +738,75 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
             <Plus className="w-3.5 h-3.5" />
             <span>{ca ? 'Nou llenç buit' : 'Nuevo lienzo vacío'}</span>
           </button>
+          {diagrams.length > 1 && (
+            <button
+              type="button"
+              onClick={handleDeleteDiagram}
+              title="Eliminar diagrama actual"
+              className="p-1.5 rounded text-neutral-400 hover:text-red-400 hover:bg-red-500/10"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
 
         <div className="flex items-center gap-1.5 text-xs">
-          <button type="button" onClick={handleAlignTop} title="Alinear horizontalmente" className="p-1.5 rounded hover:bg-neutral-200 dark:hover:bg-neutral-800">
+          <button type="button" onClick={handleAlignTop} title="Alinear arriba" className="p-1.5 rounded hover:bg-neutral-200 dark:hover:bg-neutral-800">
             <AlignVerticalJustifyStart className="w-3.5 h-3.5" />
           </button>
-          <button type="button" onClick={handleAlignLeft} title="Alinear verticalmente" className="p-1.5 rounded hover:bg-neutral-200 dark:hover:bg-neutral-800">
+          <button type="button" onClick={handleAlignLeft} title="Alinear a la izquierda" className="p-1.5 rounded hover:bg-neutral-200 dark:hover:bg-neutral-800">
             <AlignHorizontalJustifyStart className="w-3.5 h-3.5" />
           </button>
           {selectedNodeId && (
-            <button
-              type="button"
-              onClick={() => {
-                const node = activeDiagram?.nodes.find((n) => n.id === selectedNodeId);
-                if (!node) return;
-                onSaveBlockToLibrary({
-                  category: 'Bloques personalizados',
-                  name: node.data.label,
-                  color: node.data.borderColor,
-                  ports: node.data.ports,
-                });
-              }}
-              title="Guardar bloque en biblioteca"
-              className="p-1.5 rounded text-teal-400 hover:bg-teal-500/15"
-            >
-              <BookmarkPlus className="w-3.5 h-3.5" />
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={handleDuplicateSelectedNode}
+                title="Duplicar bloque"
+                className="p-1.5 rounded hover:bg-neutral-200 dark:hover:bg-neutral-800"
+              >
+                <Copy className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const node = activeDiagram?.nodes.find((n) => n.id === selectedNodeId);
+                  if (!node) return;
+                  onSaveBlockToLibrary({
+                    category: 'Bloques personalizados',
+                    name: node.data.label,
+                    color: node.data.borderColor,
+                    ports: node.data.ports,
+                  });
+                }}
+                title="Guardar bloque en biblioteca"
+                className="p-1.5 rounded text-teal-400 hover:bg-teal-500/15"
+              >
+                <BookmarkPlus className="w-3.5 h-3.5" />
+              </button>
+            </>
           )}
           {(selectedNodeId || selectedEdgeId) && (
             <button type="button" onClick={handleDeleteSelected} title="Eliminar seleccionado" className="p-1.5 rounded text-red-400 hover:bg-red-500/15">
               <Trash2 className="w-3.5 h-3.5" />
             </button>
           )}
+          <button
+            type="button"
+            onClick={handleSaveDiagramAsTemplate}
+            title="Guardar diagrama como plantilla"
+            className="flex items-center gap-1 rounded border border-teal-500/40 bg-teal-500/10 px-2 py-1 text-[11px] text-teal-400 hover:bg-teal-500/20"
+          >
+            <FilePlus2 className="w-3 h-3" /> Plantilla
+          </button>
           <button type="button" onClick={handleExportPNG} className="flex items-center gap-1 rounded border border-neutral-300 dark:border-neutral-700 px-2 py-1 text-[11px] hover:bg-neutral-100 dark:hover:bg-neutral-800">
             <Download className="w-3 h-3" /> PNG
+          </button>
+          <button type="button" onClick={handleExportSVG} className="rounded border border-neutral-300 dark:border-neutral-700 px-2 py-1 text-[11px] hover:bg-neutral-100 dark:hover:bg-neutral-800">
+            SVG
+          </button>
+          <button type="button" onClick={handleExportPDF} className="rounded border border-amber-500/40 bg-amber-600/20 text-amber-500 px-2 py-1 text-[11px] hover:bg-amber-600/30">
+            PDF
           </button>
           <button type="button" onClick={handleExportJSON} className="rounded border border-neutral-300 dark:border-neutral-700 px-2 py-1 text-[11px] hover:bg-neutral-100 dark:hover:bg-neutral-800">
             JSON
@@ -611,33 +816,83 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
 
       {/* Main Split: Block Palette + React Flow Canvas */}
       <div className="flex-1 flex overflow-hidden relative">
-        <aside className="w-52 shrink-0 border-r border-neutral-200 dark:border-[#2a2f38] bg-white dark:bg-[#1a1d23] p-2.5 overflow-y-auto space-y-1.5">
-          <div className="text-[11px] font-semibold text-neutral-500 dark:text-neutral-400 px-1 pb-1">
-            {ca ? 'Afegir blocs i equips' : 'Añadir bloques y equipos'}
+        <aside className="w-56 shrink-0 border-r border-neutral-200 dark:border-[#2a2f38] bg-white dark:bg-[#1a1d23] p-2.5 overflow-y-auto space-y-3">
+          <div className="space-y-1">
+            <div className="text-[11px] font-semibold text-neutral-500 dark:text-neutral-400 px-1">
+              {ca ? 'Afegir blocs i equips' : 'Añadir bloques y equipos'}
+            </div>
+            {NODE_PRESETS.map((preset) => (
+              <button
+                key={preset.label}
+                type="button"
+                onClick={() => handleAddNodePreset(preset)}
+                className="w-full text-left rounded border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-[#141619] px-2.5 py-1.5 text-xs hover:border-amber-500/60 transition-colors flex items-center justify-between gap-2"
+              >
+                <span className="truncate font-medium text-neutral-800 dark:text-neutral-200">{preset.label}</span>
+                <span className="text-[10px] font-mono text-neutral-500">{preset.ports.length}p</span>
+              </button>
+            ))}
           </div>
-          {NODE_PRESETS.map((preset) => (
-            <button
-              key={preset.label}
-              type="button"
-              onClick={() => handleAddNodePreset(preset)}
-              className="w-full text-left rounded border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-[#141619] px-2.5 py-2 text-xs hover:border-amber-500/60 transition-colors flex items-center justify-between gap-2"
-            >
-              <span className="truncate font-medium text-neutral-800 dark:text-neutral-200">{preset.label}</span>
-              <span className="text-[10px] font-mono text-neutral-500">{preset.ports.length}p</span>
-            </button>
-          ))}
+
+          {savedCustomBlocks.length > 0 && (
+            <div className="space-y-1 pt-2 border-t border-neutral-200 dark:border-neutral-800">
+              <div className="text-[11px] font-semibold text-teal-400 px-1">
+                Bloques de mi biblioteca ({savedCustomBlocks.length})
+              </div>
+              {savedCustomBlocks.map((blk) => (
+                <button
+                  key={blk.id}
+                  type="button"
+                  onClick={() =>
+                    handleAddNodePreset({
+                      kind: 'block',
+                      label: blk.name,
+                      color: '#1b1e23',
+                      border: blk.color || '#14b8a6',
+                      ports: (blk.ports || []).map(({ id: _id, ...rest }) => rest),
+                    })
+                  }
+                  className="w-full text-left rounded border border-teal-500/30 bg-teal-500/5 px-2.5 py-1.5 text-xs hover:border-teal-400 flex items-center justify-between gap-2"
+                >
+                  <span className="truncate">{blk.name}</span>
+                  <span className="text-[10px] font-mono text-teal-400">{blk.ports?.length ?? 0}p</span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {savedDiagramTemplates.length > 0 && (
+            <div className="space-y-1 pt-2 border-t border-neutral-200 dark:border-neutral-800">
+              <div className="text-[11px] font-semibold text-amber-400 px-1">
+                Plantillas guardadas ({savedDiagramTemplates.length})
+              </div>
+              {savedDiagramTemplates.map((tpl) => (
+                <button
+                  key={tpl.id}
+                  type="button"
+                  onClick={() => handleLoadTemplateFromLibrary(tpl)}
+                  className="w-full text-left rounded border border-amber-500/30 bg-amber-500/5 px-2.5 py-1.5 text-xs hover:border-amber-400 truncate"
+                >
+                  + {tpl.name.replace(/^Diagrama:\s*/i, '')}
+                </button>
+              ))}
+            </div>
+          )}
         </aside>
 
         <div className="flex-1 relative" data-testid="diagram-flow-container">
           {compatibilityIssues.length > 0 && (
-            <div className="absolute top-3 left-3 right-3 z-20 rounded-md border border-red-500/40 bg-[#1a1d23]/95 px-3 py-2 text-xs text-red-300 shadow-lg space-y-1">
-              <div className="flex items-center gap-1.5 font-semibold text-red-400">
+            <div className="absolute top-3 left-3 right-3 z-20 rounded-md border border-amber-500/40 bg-[#1a1d23]/95 px-3 py-2 text-xs shadow-lg space-y-1">
+              <div className="flex items-center gap-1.5 font-semibold text-amber-400">
                 <AlertTriangle className="w-3.5 h-3.5" />
-                <span>Advertencias de compatibilidad de puertos ({compatibilityIssues.length})</span>
+                <span>Validación de compatibilidad ({compatibilityIssues.length} avisos/errores)</span>
               </div>
               {compatibilityIssues.slice(0, 3).map((iss) => (
-                <div key={iss.edgeId} className="text-[11px] text-neutral-300">
-                  · {iss.message}
+                <div
+                  key={iss.edgeId}
+                  className={`text-[11px] ${iss.status === 'incompatible' ? 'text-red-400' : 'text-amber-300'}`}
+                >
+                  · [{iss.status === 'incompatible' ? 'Incompatible' : 'Requiere adaptador'}] {iss.message}
                 </div>
               ))}
             </div>

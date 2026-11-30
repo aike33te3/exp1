@@ -56,19 +56,44 @@ test('detectInputListIssues catches duplicate channels and incomplete entries', 
   assert.ok(report.rowWarnings['r2'].some((w) => w.includes('Falta instrumento')));
 });
 
-test('checkPortCompatibility detects valid, adapter-warning, and critical incompatibilities', () => {
+test('checkPortCompatibility detects compatible, adapter-required, and incompatible connections', () => {
   const xlrOut: PortDef = { id: 'p1', name: 'OUT 1', direction: 'out', connectorType: 'XLR', signalType: 'audio-mic' };
   const xlrIn: PortDef = { id: 'p2', name: 'IN 1', direction: 'in', connectorType: 'XLR', signalType: 'audio-mic' };
+  const trsIn: PortDef = { id: 'p2b', name: 'TRS IN', direction: 'in', connectorType: 'TRS', signalType: 'audio-line' };
   const powerOut: PortDef = { id: 'p3', name: '230V', direction: 'out', connectorType: 'Alimentación eléctrica', signalType: 'power' };
   const speakonOut: PortDef = { id: 'p4', name: 'SPK', direction: 'out', connectorType: 'Speakon', signalType: 'audio-speaker' };
   const danteBidir: PortDef = { id: 'p5', name: 'Dante Pri', direction: 'bidir', connectorType: 'Dante', signalType: 'digital-audio' };
   const ethBidir: PortDef = { id: 'p6', name: 'Switch 1', direction: 'bidir', connectorType: 'Ethernet', signalType: 'network' };
+  const fiberBidir: PortDef = { id: 'p7', name: 'SFP', direction: 'bidir', connectorType: 'Fibra óptica', signalType: 'network' };
+  const midiOut: PortDef = { id: 'p8', name: 'MIDI Out', direction: 'out', connectorType: 'MIDI', signalType: 'control' };
+  const usbIn: PortDef = { id: 'p9', name: 'USB In', direction: 'in', connectorType: 'USB', signalType: 'control' };
+  const aes50Bidir: PortDef = { id: 'p10', name: 'AES50 A', direction: 'bidir', connectorType: 'AES50', signalType: 'digital-audio' };
 
-  assert.equal(checkPortCompatibility(xlrOut, xlrIn).severity, 'ok');
-  assert.equal(checkPortCompatibility(xlrIn, xlrIn).severity, 'error');
-  assert.equal(checkPortCompatibility(powerOut, xlrIn).severity, 'error');
-  assert.equal(checkPortCompatibility(speakonOut, xlrIn).severity, 'error');
-  assert.equal(checkPortCompatibility(danteBidir, ethBidir).severity, 'ok');
+  const okRes = checkPortCompatibility(xlrOut, xlrIn);
+  assert.equal(okRes.severity, 'ok');
+  assert.equal(okRes.status, 'compatible');
+
+  const dirErr = checkPortCompatibility(xlrIn, xlrIn);
+  assert.equal(dirErr.severity, 'error');
+  assert.equal(dirErr.status, 'incompatible');
+
+  assert.equal(checkPortCompatibility(powerOut, xlrIn).status, 'incompatible');
+  assert.equal(checkPortCompatibility(speakonOut, xlrIn).status, 'incompatible');
+  assert.equal(checkPortCompatibility(danteBidir, ethBidir).status, 'compatible');
+
+  const xlrTrs = checkPortCompatibility(xlrOut, trsIn);
+  assert.equal(xlrTrs.status, 'adapter');
+  assert.equal(xlrTrs.severity, 'warning');
+
+  const midiUsb = checkPortCompatibility(midiOut, usbIn);
+  assert.equal(midiUsb.status, 'adapter');
+
+  const danteFiber = checkPortCompatibility(danteBidir, fiberBidir);
+  assert.equal(danteFiber.status, 'adapter');
+
+  const aesDante = checkPortCompatibility(aes50Bidir, danteBidir);
+  assert.equal(aesDante.status, 'incompatible');
+  assert.equal(aesDante.severity, 'error');
 });
 
 test('calculateAutoMaterialNeeds aggregates microphones, DIs, stands, monitors, and cables', () => {

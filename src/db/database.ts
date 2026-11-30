@@ -6,6 +6,7 @@ import type {
   StageFlowProject,
 } from '../types/stageflow';
 import { buildActivitat1Project, createUid, STARTER_LIBRARY_ITEMS } from '../data/templates';
+import { CURRENT_SCHEMA_VERSION, migrateProject, validateWorkspaceBackup } from '../utils/projectMigrations';
 
 export class StageFlowDB extends Dexie {
   projects!: Table<StageFlowProject, string>;
@@ -21,6 +22,22 @@ export class StageFlowDB extends Dexie {
       revisions: 'id, projectId, savedAt',
       settings: 'id',
     });
+    this.version(2)
+      .stores({
+        projects: 'id, schemaVersion, updatedAt, archived, metadata.showName',
+        libraries: 'id, category, name, createdAt',
+        revisions: 'id, projectId, savedAt',
+        settings: 'id',
+      })
+      .upgrade(async (tx) => {
+        await tx
+          .table('projects')
+          .toCollection()
+          .modify((proj: Partial<StageFlowProject>) => {
+            const migrated = migrateProject(proj);
+            Object.assign(proj, migrated);
+          });
+      });
   }
 }
 
@@ -45,12 +62,15 @@ export async function initializeDatabaseIfEmpty(): Promise<{
 
   let projects = await db.projects.orderBy('updatedAt').reverse().toArray();
   if (projects.length === 0) {
-    const starter = buildActivitat1Project();
+    const starter = migrateProject(buildActivitat1Project());
     await db.projects.put(starter);
     await saveProjectRevision(starter, 'Proyecto inicial (Plantilla Activitat 1)');
     settings = { ...settings, lastActiveProjectId: starter.id };
     await db.settings.put(settings);
     projects = [starter];
+  } else {
+    // Normalize any legacy projects transparently
+    projects = projects.map((p) => (p.schemaVersion === CURRENT_SCHEMA_VERSION ? p : migrateProject(p)));
   }
 
   let libraries = await db.libraries.toArray();
@@ -70,6 +90,7 @@ export async function initializeDatabaseIfEmpty(): Promise<{
 export async function saveProjectToDB(project: StageFlowProject): Promise<StageFlowProject> {
   const updated: StageFlowProject = {
     ...project,
+    schemaVersion: CURRENT_SCHEMA_VERSION,
     updatedAt: Date.now(),
   };
   await db.projects.put(updated);
@@ -108,6 +129,7 @@ export async function exportFullWorkspaceBackup(): Promise<string> {
   return JSON.stringify(
     {
       format: 'stageflow-workspace-backup-v1',
+      schemaVersion: CURRENT_SCHEMA_VERSION,
       exportedAt: new Date().toISOString(),
       projects,
       libraries,
@@ -118,20 +140,30 @@ export async function exportFullWorkspaceBackup(): Promise<string> {
   );
 }
 
-export async function importFullWorkspaceBackup(jsonText: string): Promise<{ importedProjects: number; importedLibraries: number }> {
-  const parsed = JSON.parse(jsonText) as {
-    format?: string;
-    projects?: StageFlowProject[];
-    libraries?: LibraryItem[];
+export async function importFullWorkspaceBackup(
+  jsonText: string
+): Promise<{ importedProjects: number; importedLibraries: number; restoredSettings: boolean }> {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(jsonText);
+  } catch {
+    throw new Error('El archivo no es un JSON válido.');
+  }
+  const check = validateWorkspaceBackup(raw);
+  if (!check.valid) {
+    throw new Error(check.error || 'Archivo de copia de seguridad no válido.');
+  }
+
+  await db.projects.bulkPut(check.projects);
+  if (check.libraries.length > 0) {
+    await db.libraries.bulkPut(check.libraries);
+  }
+  if (check.settings) {
+    await db.settings.put(check.settings);
+  }
+  return {
+    importedProjects: check.projects.length,
+    importedLibraries: check.libraries.length,
+    restoredSettings: Boolean(check.settings),
   };
-  if (parsed.format !== 'stageflow-workspace-backup-v1' || !Array.isArray(parsed.projects)) {
-    throw new Error('Archivo de copia de seguridad no válido.');
-  }
-  await db.projects.bulkPut(parsed.projects);
-  let libCount = 0;
-  if (Array.isArray(parsed.libraries) && parsed.libraries.length > 0) {
-    await db.libraries.bulkPut(parsed.libraries);
-    libCount = parsed.libraries.length;
-  }
-  return { importedProjects: parsed.projects.length, importedLibraries: libCount };
 }

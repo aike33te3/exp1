@@ -16,6 +16,13 @@ import {
 } from 'react-konva';
 import {
   AlignCenterHorizontal,
+  AlignCenterVertical,
+  AlignHorizontalDistributeCenter,
+  AlignLeft,
+  AlignRight,
+  AlignVerticalDistributeCenter,
+  ArrowDown,
+  ArrowUp,
   ArrowUpRight,
   BookmarkPlus,
   Cable,
@@ -33,7 +40,6 @@ import {
   Minus,
   MousePointer,
   Plus,
-  Redo2,
   Ruler,
   Square,
   Trash2,
@@ -54,6 +60,20 @@ import type {
   UILanguage,
 } from '../types/stageflow';
 import { buildStagePlotSVG, downloadBlob, downloadTextFile } from '../utils/exporters';
+import {
+  addStageLayer,
+  alignStageShapes,
+  computeRoutedStageConnection,
+  computeSmartSnapGuides,
+  deleteStageLayer,
+  distributeStageShapes,
+  getAllShapeAnchors,
+  renameStageLayer,
+  reorderStageLayer,
+  type AlignMode,
+  type AnchorSide,
+  type SnapGuide,
+} from '../utils/stagePlotLogic';
 
 export type StageTool =
   | 'select'
@@ -100,25 +120,6 @@ const KonvaLoadedImage: React.FC<{ dataUrl: string; width: number; height: numbe
   return <KonvaImage image={img} width={width} height={height} opacity={opacity} />;
 };
 
-function getAnchorPx(shape: StageShape, anchor: StageConnection['fromAnchor'] = 'center') {
-  const x = STAGE_PAD + shape.x * PX_PER_M;
-  const y = STAGE_PAD + shape.y * PX_PER_M;
-  const w = shape.width * PX_PER_M;
-  const h = shape.height * PX_PER_M;
-  switch (anchor) {
-    case 'top':
-      return { x: x + w / 2, y };
-    case 'bottom':
-      return { x: x + w / 2, y: y + h };
-    case 'left':
-      return { x, y: y + h / 2 };
-    case 'right':
-      return { x: x + w, y: y + h / 2 };
-    default:
-      return { x: x + w / 2, y: y + h / 2 };
-  }
-}
-
 export const StagePlotEditor: React.FC<StagePlotEditorProps> = ({
   stagePlot,
   libraryItems,
@@ -139,12 +140,16 @@ export const StagePlotEditor: React.FC<StagePlotEditorProps> = ({
   const [zoom, setZoom] = useState(0.95);
   const [panOffset, setPanOffset] = useState({ x: 24, y: 16 });
   const [viewportSize, setViewportSize] = useState({ width: 900, height: 620 });
-  const [connectSourceId, setConnectSourceId] = useState<string | null>(null);
+  const [connectSource, setConnectSource] = useState<{ shapeId: string; anchor: AnchorSide } | null>(null);
   const [editingShapeId, setEditingShapeId] = useState<string | null>(null);
   const [editingText, setEditingText] = useState('');
   const [showLibraryDrawer, setShowLibraryDrawer] = useState(true);
   const [libFilter, setLibFilter] = useState('');
   const [showLayersPanel, setShowLayersPanel] = useState(false);
+  const [newLayerName, setNewLayerName] = useState('');
+  const [editingLayerId, setEditingLayerId] = useState<string | null>(null);
+  const [editingLayerName, setEditingLayerName] = useState('');
+  const [snapGuides, setSnapGuides] = useState<SnapGuide[]>([]);
 
   const ca = lang === 'ca';
 
@@ -167,16 +172,17 @@ export const StagePlotEditor: React.FC<StagePlotEditorProps> = ({
   useEffect(() => {
     const tr = transformerRef.current;
     if (!tr) return;
+    const layerMap = new Map(stagePlot.layers.map((l) => [l.id, l]));
     const nodes = selectedShapeIds
       .map((id) => {
         const s = stagePlot.shapes.find((sh) => sh.id === id);
-        if (!s || s.locked) return null;
+        if (!s || s.locked || layerMap.get(s.layerId)?.locked) return null;
         return shapeNodeRefs.current[id] ?? null;
       })
       .filter((n): n is Konva.Node => Boolean(n));
     tr.nodes(nodes);
     tr.getLayer()?.batchDraw();
-  }, [selectedShapeIds, stagePlot.shapes]);
+  }, [selectedShapeIds, stagePlot.shapes, stagePlot.layers]);
 
   const snapValue = (meters: number): number => {
     if (!stagePlot.snapToGrid) return Math.round(meters * 100) / 100;
@@ -190,7 +196,11 @@ export const StagePlotEditor: React.FC<StagePlotEditorProps> = ({
   const combinedLibrary = useMemo(() => {
     const map = new Map<string, Omit<LibraryItem, 'createdAt'>>();
     for (const item of STARTER_LIBRARY_ITEMS) map.set(item.id, item);
-    for (const item of libraryItems) map.set(item.id, item);
+    for (const item of libraryItems) {
+      if (item.category !== 'Plantillas' && !item.ports?.length) {
+        map.set(item.id, item);
+      }
+    }
     return Array.from(map.values()).filter((item) => {
       if (!libFilter.trim()) return true;
       const q = libFilter.toLowerCase();
@@ -198,7 +208,20 @@ export const StagePlotEditor: React.FC<StagePlotEditorProps> = ({
     });
   }, [libraryItems, libFilter]);
 
+  const orderedVisibleShapes = useMemo(() => {
+    const layerOrder = new Map(stagePlot.layers.map((l, idx) => [l.id, idx]));
+    const layerMap = new Map(stagePlot.layers.map((l) => [l.id, l]));
+    return stagePlot.shapes
+      .filter((s) => layerMap.get(s.layerId)?.visible !== false)
+      .slice()
+      .sort((a, b) => (layerOrder.get(a.layerId) ?? 999) - (layerOrder.get(b.layerId) ?? 999));
+  }, [stagePlot.shapes, stagePlot.layers]);
+
   const addShapeAt = (kind: StageShapeKind, xMeters: number, yMeters: number, overrides?: Partial<StageShape>) => {
+    const unlockedLayer = stagePlot.layers.find((l) => !l.locked && l.visible);
+    const defaultLayerId =
+      unlockedLayer?.id || stagePlot.layers[1]?.id || stagePlot.layers[0]?.id || 'layer-equip';
+
     const newShape: StageShape = {
       id: createUid('shape'),
       kind,
@@ -223,9 +246,10 @@ export const StagePlotEditor: React.FC<StagePlotEditorProps> = ({
           : 'Elemento'),
       x: snapValue(xMeters),
       y: snapValue(yMeters),
-      width: overrides?.width ?? (kind === 'text' ? 1.8 : 1.2),
-      height: overrides?.height ?? (kind === 'text' ? 0.5 : 0.8),
+      width: overrides?.width ?? (kind === 'text' ? 1.8 : kind === 'ellipse' ? 1.6 : 1.2),
+      height: overrides?.height ?? (kind === 'text' ? 0.5 : 0.9),
       rotation: 0,
+      sides: kind === 'polygon' ? 6 : undefined,
       fill: overrides?.fill ?? (kind === 'text' ? 'transparent' : '#21262e'),
       stroke: overrides?.stroke ?? '#f59e0b',
       strokeWidth: kind === 'text' ? 0 : 1.8,
@@ -233,7 +257,7 @@ export const StagePlotEditor: React.FC<StagePlotEditorProps> = ({
       fontSize: 12,
       textColor: '#f8fafc',
       locked: false,
-      layerId: stagePlot.layers[1]?.id || stagePlot.layers[0]?.id || 'layer-equip',
+      layerId: defaultLayerId,
       points: kind === 'line' || kind === 'arrow' ? [0, 0, 1.8, 0] : undefined,
       ...overrides,
     };
@@ -262,19 +286,18 @@ export const StagePlotEditor: React.FC<StagePlotEditorProps> = ({
   };
 
   const handleStageMouseDown = (e: Konva.KonvaEventObject<MouseEvent>) => {
-    // Clicked on empty stage background
     const clickedEmpty = e.target === e.target.getStage() || e.target.name() === 'stage-floor';
     if (!clickedEmpty) return;
 
     if (tool === 'select' || tool === 'pan') {
       onSelectShapes([]);
       onSelectConnection(null);
-      setConnectSourceId(null);
+      setConnectSource(null);
       return;
     }
 
     if (tool === 'connect') {
-      setConnectSourceId(null);
+      setConnectSource(null);
       return;
     }
 
@@ -289,31 +312,42 @@ export const StagePlotEditor: React.FC<StagePlotEditorProps> = ({
     addShapeAt(tool as StageShapeKind, xM, yM);
   };
 
+  const completeAnchorConnection = (targetShapeId: string, anchor: AnchorSide) => {
+    if (!connectSource) {
+      setConnectSource({ shapeId: targetShapeId, anchor });
+      return;
+    }
+    if (connectSource.shapeId === targetShapeId) {
+      setConnectSource({ shapeId: targetShapeId, anchor });
+      return;
+    }
+    const newConn: StageConnection = {
+      id: createUid('sconn'),
+      fromShapeId: connectSource.shapeId,
+      toShapeId: targetShapeId,
+      fromAnchor: connectSource.anchor,
+      toAnchor: anchor,
+      cableType: 'XLR',
+      label: 'XLR / Señal',
+      color: '#14b8a6',
+      isArrow: true,
+      direction: 'uni',
+      channel: '',
+      notes: '',
+    };
+    onChange({
+      ...stagePlot,
+      connections: [...stagePlot.connections, newConn],
+    });
+    setConnectSource(null);
+    setTool('select');
+    onSelectConnection(newConn.id);
+    onSelectShapes([]);
+  };
+
   const handleShapeSelect = (shape: StageShape, shiftKey: boolean) => {
     if (tool === 'connect') {
-      if (!connectSourceId) {
-        setConnectSourceId(shape.id);
-      } else if (connectSourceId !== shape.id) {
-        const newConn: StageConnection = {
-          id: createUid('sconn'),
-          fromShapeId: connectSourceId,
-          toShapeId: shape.id,
-          fromAnchor: 'center',
-          toAnchor: 'center',
-          cableType: 'XLR',
-          label: 'XLR / Señal',
-          color: '#14b8a6',
-          isArrow: true,
-        };
-        onChange({
-          ...stagePlot,
-          connections: [...stagePlot.connections, newConn],
-        });
-        setConnectSourceId(null);
-        setTool('select');
-        onSelectConnection(newConn.id);
-        onSelectShapes([]);
-      }
+      completeAnchorConnection(shape.id, 'center');
       return;
     }
 
@@ -332,9 +366,33 @@ export const StagePlotEditor: React.FC<StagePlotEditorProps> = ({
     }
   };
 
+  const handleDragMove = (shape: StageShape, e: Konva.KonvaEventObject<DragEvent>) => {
+    const rawX = (e.target.x() - STAGE_PAD) / PX_PER_M;
+    const rawY = (e.target.y() - STAGE_PAD) / PX_PER_M;
+    const otherShapes = stagePlot.shapes.filter((s) => s.id !== shape.id && !selectedShapeIds.includes(s.id));
+    const snap = computeSmartSnapGuides(
+      { x: rawX, y: rawY, width: shape.width, height: shape.height },
+      otherShapes,
+      stagePlot.stageWidthMeters,
+      stagePlot.stageDepthMeters
+    );
+    setSnapGuides(snap.guides);
+  };
+
   const handleDragEnd = (shape: StageShape, e: Konva.KonvaEventObject<DragEvent>) => {
-    const newX = snapValue((e.target.x() - STAGE_PAD) / PX_PER_M);
-    const newY = snapValue((e.target.y() - STAGE_PAD) / PX_PER_M);
+    setSnapGuides([]);
+    const rawX = (e.target.x() - STAGE_PAD) / PX_PER_M;
+    const rawY = (e.target.y() - STAGE_PAD) / PX_PER_M;
+    const otherShapes = stagePlot.shapes.filter((s) => s.id !== shape.id && !selectedShapeIds.includes(s.id));
+    const smart = computeSmartSnapGuides(
+      { x: rawX, y: rawY, width: shape.width, height: shape.height },
+      otherShapes,
+      stagePlot.stageWidthMeters,
+      stagePlot.stageDepthMeters
+    );
+
+    const newX = smart.guides.some((g) => g.orientation === 'v') ? smart.x : snapValue(rawX);
+    const newY = smart.guides.some((g) => g.orientation === 'h') ? smart.y : snapValue(rawY);
     const dx = newX - shape.x;
     const dy = newY - shape.y;
 
@@ -432,15 +490,26 @@ export const StagePlotEditor: React.FC<StagePlotEditorProps> = ({
     });
   };
 
-  const alignSelectedCenter = () => {
+  const applyAlign = (mode: AlignMode) => {
     if (selectedShapeIds.length === 0) return;
     onChange({
       ...stagePlot,
-      shapes: stagePlot.shapes.map((s) =>
-        selectedShapeIds.includes(s.id)
-          ? { ...s, x: snapValue(stagePlot.stageWidthMeters / 2 - s.width / 2) }
-          : s
+      shapes: alignStageShapes(
+        stagePlot.shapes,
+        selectedShapeIds,
+        mode,
+        stagePlot.stageWidthMeters,
+        stagePlot.stageDepthMeters,
+        snapValue
       ),
+    });
+  };
+
+  const applyDistribute = (axis: 'horizontal' | 'vertical') => {
+    if (selectedShapeIds.length < 3) return;
+    onChange({
+      ...stagePlot,
+      shapes: distributeStageShapes(stagePlot.shapes, selectedShapeIds, axis, snapValue),
     });
   };
 
@@ -450,14 +519,32 @@ export const StagePlotEditor: React.FC<StagePlotEditorProps> = ({
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === 'string') {
-        addShapeAt('image', 1, 1, {
-          name: file.name.replace(/\.[^.]+$/, ''),
-          width: 3,
-          height: 2,
-          imageDataUrl: reader.result,
-          fill: 'transparent',
-          stroke: '#475569',
-        });
+        const dataUrl = reader.result;
+        const probe = new window.Image();
+        probe.onload = () => {
+          const aspect = probe.height / Math.max(1, probe.width);
+          const w = 2.6;
+          const h = Math.max(0.5, Math.min(4.5, Math.round(w * aspect * 100) / 100));
+          addShapeAt('image', 1, 1, {
+            name: file.name.replace(/\.[^.]+$/, ''),
+            width: w,
+            height: h,
+            imageDataUrl: dataUrl,
+            fill: 'transparent',
+            stroke: '#475569',
+          });
+        };
+        probe.onerror = () => {
+          addShapeAt('image', 1, 1, {
+            name: file.name.replace(/\.[^.]+$/, ''),
+            width: 2.6,
+            height: 1.8,
+            imageDataUrl: dataUrl,
+            fill: 'transparent',
+            stroke: '#475569',
+          });
+        };
+        probe.src = dataUrl;
       }
     };
     reader.readAsDataURL(file);
@@ -467,7 +554,6 @@ export const StagePlotEditor: React.FC<StagePlotEditorProps> = ({
   const handleExportPNG = () => {
     const stage = stageRef.current;
     if (!stage) return;
-    // Temporarily hide transformer handles for clean capture
     const tr = transformerRef.current;
     if (tr) tr.visible(false);
     const uri = stage.toDataURL({ pixelRatio: 2 });
@@ -490,9 +576,14 @@ export const StagePlotEditor: React.FC<StagePlotEditorProps> = ({
     const uri = stage.toDataURL({ pixelRatio: 2 });
     if (tr) tr.visible(true);
     const pdf = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
+    const pageW = pdf.internal.pageSize.getWidth();
+    const pageH = pdf.internal.pageSize.getHeight();
     pdf.setFontSize(14);
     pdf.text('Stage Plot — StageFlow Studio', 14, 14);
-    pdf.addImage(uri, 'PNG', 14, 20, 268, 175);
+    const ratio = Math.min((pageW - 28) / viewportSize.width, (pageH - 30) / viewportSize.height);
+    const drawW = viewportSize.width * ratio;
+    const drawH = viewportSize.height * ratio;
+    pdf.addImage(uri, 'PNG', 14 + (pageW - 28 - drawW) / 2, 20, drawW, drawH);
     pdf.save('StagePlot.pdf');
   };
 
@@ -507,21 +598,22 @@ export const StagePlotEditor: React.FC<StagePlotEditorProps> = ({
           {[
             { id: 'select', icon: <MousePointer className="w-3.5 h-3.5" />, label: 'Seleccionar' },
             { id: 'pan', icon: <Hand className="w-3.5 h-3.5" />, label: 'Mover lienzo' },
-            { id: 'rect', icon: <Square className="w-3.5 h-3.5" />, label: 'Cuadrado / Rectángulo' },
+            { id: 'rect', icon: <Square className="w-3.5 h-3.5" />, label: 'Rectángulo / Cuadrado' },
             { id: 'block', icon: <Plus className="w-3.5 h-3.5" />, label: 'Bloque técnico' },
             { id: 'circle', icon: <Circle className="w-3.5 h-3.5" />, label: 'Círculo' },
+            { id: 'ellipse', icon: <span className="inline-block w-3.5 h-2.5 rounded-full border-2 border-current" />, label: 'Elipse' },
             { id: 'polygon', icon: <Hexagon className="w-3.5 h-3.5" />, label: 'Polígono' },
             { id: 'line', icon: <Minus className="w-3.5 h-3.5" />, label: 'Línea' },
             { id: 'arrow', icon: <ArrowUpRight className="w-3.5 h-3.5" />, label: 'Flecha' },
             { id: 'text', icon: <Type className="w-3.5 h-3.5" />, label: 'Texto' },
-            { id: 'connect', icon: <Cable className="w-3.5 h-3.5" />, label: 'Conectar cable' },
+            { id: 'connect', icon: <Cable className="w-3.5 h-3.5" />, label: 'Conectar por anclaje' },
           ].map((t) => (
             <button
               key={t.id}
               type="button"
               onClick={() => {
                 setTool(t.id as StageTool);
-                setConnectSourceId(null);
+                setConnectSource(null);
               }}
               title={t.label}
               aria-label={t.label}
@@ -603,13 +695,32 @@ export const StagePlotEditor: React.FC<StagePlotEditorProps> = ({
           </button>
 
           {selectedShapeIds.length > 0 && (
-            <div className="flex items-center gap-1 border-l border-neutral-200 dark:border-neutral-700 pl-2">
+            <div className="flex items-center gap-0.5 border-l border-neutral-200 dark:border-neutral-700 pl-2">
               <button type="button" onClick={duplicateSelected} title="Duplicar" className="p-1.5 rounded hover:bg-neutral-200 dark:hover:bg-neutral-800">
                 <Copy className="w-3.5 h-3.5" />
               </button>
-              <button type="button" onClick={alignSelectedCenter} title="Centrar en escenario" className="p-1.5 rounded hover:bg-neutral-200 dark:hover:bg-neutral-800">
+              <button type="button" onClick={() => applyAlign('left')} title="Alinear izquierda" className="p-1.5 rounded hover:bg-neutral-200 dark:hover:bg-neutral-800">
+                <AlignLeft className="w-3.5 h-3.5" />
+              </button>
+              <button type="button" onClick={() => applyAlign('centerH')} title="Centrar horizontalmente" className="p-1.5 rounded hover:bg-neutral-200 dark:hover:bg-neutral-800">
                 <AlignCenterHorizontal className="w-3.5 h-3.5" />
               </button>
+              <button type="button" onClick={() => applyAlign('right')} title="Alinear derecha" className="p-1.5 rounded hover:bg-neutral-200 dark:hover:bg-neutral-800">
+                <AlignRight className="w-3.5 h-3.5" />
+              </button>
+              <button type="button" onClick={() => applyAlign('middleV')} title="Centrar verticalmente" className="p-1.5 rounded hover:bg-neutral-200 dark:hover:bg-neutral-800">
+                <AlignCenterVertical className="w-3.5 h-3.5" />
+              </button>
+              {selectedShapeIds.length >= 3 && (
+                <>
+                  <button type="button" onClick={() => applyDistribute('horizontal')} title="Distribuir horizontalmente" className="p-1.5 rounded text-teal-400 hover:bg-teal-500/15">
+                    <AlignHorizontalDistributeCenter className="w-3.5 h-3.5" />
+                  </button>
+                  <button type="button" onClick={() => applyDistribute('vertical')} title="Distribuir verticalmente" className="p-1.5 rounded text-teal-400 hover:bg-teal-500/15">
+                    <AlignVerticalDistributeCenter className="w-3.5 h-3.5" />
+                  </button>
+                </>
+              )}
               {selectedShapeIds.length > 1 && (
                 <button type="button" onClick={toggleGroupSelected} title="Agrupar / Desagrupar" className="p-1.5 rounded hover:bg-neutral-200 dark:hover:bg-neutral-800">
                   {stagePlot.shapes.find((s) => s.id === selectedShapeIds[0])?.groupId ? (
@@ -663,8 +774,16 @@ export const StagePlotEditor: React.FC<StagePlotEditorProps> = ({
           </div>
 
           <div className="flex items-center gap-1 border-l border-neutral-200 dark:border-neutral-700 pl-2">
-            <button type="button" onClick={() => setShowLayersPanel(!showLayersPanel)} className="px-2 py-1 rounded border border-neutral-300 dark:border-neutral-700 text-[11px] hover:bg-neutral-100 dark:hover:bg-neutral-800">
-              {ca ? 'Capes' : 'Capas'}
+            <button
+              type="button"
+              onClick={() => setShowLayersPanel(!showLayersPanel)}
+              className={`px-2 py-1 rounded border text-[11px] ${
+                showLayersPanel
+                  ? 'border-amber-500/50 bg-amber-500/10 text-amber-400'
+                  : 'border-neutral-300 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800'
+              }`}
+            >
+              {ca ? 'Capes' : 'Capas'} ({stagePlot.layers.length})
             </button>
             <button type="button" onClick={handleExportPNG} className="flex items-center gap-1 px-2 py-1 rounded border border-neutral-300 dark:border-neutral-700 text-[11px] hover:bg-neutral-100 dark:hover:bg-neutral-800">
               <Download className="w-3 h-3" /> PNG
@@ -679,7 +798,7 @@ export const StagePlotEditor: React.FC<StagePlotEditorProps> = ({
         </div>
       </div>
 
-      {/* Main Editor Body: Equipment Drawer + Konva Canvas */}
+      {/* Main Editor Body */}
       <div className="flex-1 flex overflow-hidden relative">
         {/* Equipment Library Drawer */}
         {showLibraryDrawer && (
@@ -746,53 +865,146 @@ export const StagePlotEditor: React.FC<StagePlotEditorProps> = ({
           </button>
         )}
 
-        {/* Layers floating panel */}
+        {/* Full Layers Manager Floating Panel */}
         {showLayersPanel && (
-          <div className="absolute right-3 top-3 z-20 w-60 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-[#1a1d23] p-3 shadow-lg space-y-2">
-            <div className="flex items-center justify-between text-xs font-semibold">
+          <div className="absolute right-3 top-3 z-20 w-72 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-[#1a1d23] p-3 shadow-xl space-y-2.5">
+            <div className="flex items-center justify-between text-xs font-semibold border-b border-neutral-800 pb-1.5">
               <span>Capas del Stage Plot</span>
-              <button type="button" onClick={() => setShowLayersPanel(false)} className="text-neutral-400">×</button>
+              <button type="button" onClick={() => setShowLayersPanel(false)} className="text-neutral-400 hover:text-neutral-200">×</button>
             </div>
-            {stagePlot.layers.map((layer) => (
-              <div key={layer.id} className="flex items-center justify-between text-xs py-1 border-b border-neutral-800/40">
-                <span className="truncate">{layer.name}</span>
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onChange({
-                        ...stagePlot,
-                        layers: stagePlot.layers.map((l) => (l.id === layer.id ? { ...l, visible: !l.visible } : l)),
-                      })
-                    }
-                    className="p-1 text-neutral-400 hover:text-neutral-100"
-                  >
-                    {layer.visible ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onChange({
-                        ...stagePlot,
-                        layers: stagePlot.layers.map((l) => (l.id === layer.id ? { ...l, locked: !l.locked } : l)),
-                      })
-                    }
-                    className="p-1 text-neutral-400 hover:text-neutral-100"
-                  >
-                    {layer.locked ? <Lock className="w-3.5 h-3.5 text-amber-400" /> : <Unlock className="w-3.5 h-3.5" />}
-                  </button>
+            <div className="space-y-1 max-h-56 overflow-y-auto">
+              {stagePlot.layers.map((layer, idx) => (
+                <div key={layer.id} className="flex items-center justify-between gap-1 text-xs py-1 border-b border-neutral-800/40">
+                  {editingLayerId === layer.id ? (
+                    <input
+                      autoFocus
+                      type="text"
+                      value={editingLayerName}
+                      onChange={(e) => setEditingLayerName(e.target.value)}
+                      onBlur={() => {
+                        onChange(renameStageLayer(stagePlot, layer.id, editingLayerName));
+                        setEditingLayerId(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          onChange(renameStageLayer(stagePlot, layer.id, editingLayerName));
+                          setEditingLayerId(null);
+                        }
+                        if (e.key === 'Escape') setEditingLayerId(null);
+                      }}
+                      className="flex-1 min-w-0 rounded border border-amber-500 bg-[#141619] px-1.5 py-0.5 text-xs"
+                    />
+                  ) : (
+                    <button
+                      type="button"
+                      onDoubleClick={() => {
+                        setEditingLayerId(layer.id);
+                        setEditingLayerName(layer.name);
+                      }}
+                      onClick={() => {
+                        setEditingLayerId(layer.id);
+                        setEditingLayerName(layer.name);
+                      }}
+                      title="Clic para renombrar capa"
+                      className="flex-1 text-left truncate hover:text-amber-400"
+                    >
+                      {layer.name}
+                    </button>
+                  )}
+                  <div className="flex items-center gap-0.5 shrink-0">
+                    <button
+                      type="button"
+                      disabled={idx === 0}
+                      onClick={() => onChange(reorderStageLayer(stagePlot, layer.id, -1))}
+                      className="p-1 text-neutral-400 hover:text-neutral-100 disabled:opacity-30"
+                      title="Mover capa abajo en el orden"
+                    >
+                      <ArrowUp className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={idx === stagePlot.layers.length - 1}
+                      onClick={() => onChange(reorderStageLayer(stagePlot, layer.id, 1))}
+                      className="p-1 text-neutral-400 hover:text-neutral-100 disabled:opacity-30"
+                      title="Mover capa arriba en el orden"
+                    >
+                      <ArrowDown className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onChange({
+                          ...stagePlot,
+                          layers: stagePlot.layers.map((l) => (l.id === layer.id ? { ...l, visible: !l.visible } : l)),
+                        })
+                      }
+                      className="p-1 text-neutral-400 hover:text-neutral-100"
+                      title="Mostrar / ocultar capa"
+                    >
+                      {layer.visible ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onChange({
+                          ...stagePlot,
+                          layers: stagePlot.layers.map((l) => (l.id === layer.id ? { ...l, locked: !l.locked } : l)),
+                        })
+                      }
+                      className="p-1 text-neutral-400 hover:text-neutral-100"
+                      title="Bloquear / desbloquear capa"
+                    >
+                      {layer.locked ? <Lock className="w-3.5 h-3.5 text-amber-400" /> : <Unlock className="w-3.5 h-3.5" />}
+                    </button>
+                    {stagePlot.layers.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => onChange(deleteStageLayer(stagePlot, layer.id))}
+                        className="p-1 text-red-400 hover:text-red-300"
+                        title="Eliminar capa (reasigna sus elementos)"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
                 </div>
-              </div>
-            ))}
+              ))}
+            </div>
+            <div className="flex items-center gap-1 pt-1">
+              <input
+                type="text"
+                value={newLayerName}
+                onChange={(e) => setNewLayerName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && newLayerName.trim()) {
+                    onChange(addStageLayer(stagePlot, newLayerName, createUid('layer')));
+                    setNewLayerName('');
+                  }
+                }}
+                placeholder="Nueva capa..."
+                className="flex-1 rounded border border-neutral-700 bg-[#141619] px-2 py-1 text-xs"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  if (!newLayerName.trim()) return;
+                  onChange(addStageLayer(stagePlot, newLayerName, createUid('layer')));
+                  setNewLayerName('');
+                }}
+                className="rounded bg-amber-600 hover:bg-amber-500 px-2.5 py-1 text-xs font-medium text-white"
+              >
+                + Capa
+              </button>
+            </div>
           </div>
         )}
 
         {/* Status banner for connect tool */}
         {tool === 'connect' && (
           <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 rounded-md border border-teal-500/50 bg-[#1a1d23]/95 px-3.5 py-1.5 text-xs text-teal-300 shadow">
-            {connectSourceId
-              ? 'Ahora haz clic en el equipo de destino para trazar el cable.'
-              : 'Haz clic en el equipo de origen para iniciar la conexión.'}
+            {connectSource
+              ? `Origen seleccionado (${connectSource.anchor}). Haz clic en un punto de anclaje de destino.`
+              : 'Haz clic en un punto de anclaje (verde) o en un equipo para iniciar el cable.'}
           </div>
         )}
 
@@ -875,6 +1087,29 @@ export const StagePlotEditor: React.FC<StagePlotEditorProps> = ({
                 listening={false}
               />
 
+              {/* Smart Snap Guides during Drag */}
+              {snapGuides.map((g, i) =>
+                g.orientation === 'v' ? (
+                  <KonvaLine
+                    key={`sg-${i}`}
+                    points={[STAGE_PAD + g.posMeters * PX_PER_M, STAGE_PAD, STAGE_PAD + g.posMeters * PX_PER_M, STAGE_PAD + stageDepthPx]}
+                    stroke="#14b8a6"
+                    strokeWidth={1.2}
+                    dash={[4, 4]}
+                    listening={false}
+                  />
+                ) : (
+                  <KonvaLine
+                    key={`sg-${i}`}
+                    points={[STAGE_PAD, STAGE_PAD + g.posMeters * PX_PER_M, STAGE_PAD + stageWidthPx, STAGE_PAD + g.posMeters * PX_PER_M]}
+                    stroke="#14b8a6"
+                    strokeWidth={1.2}
+                    dash={[4, 4]}
+                    listening={false}
+                  />
+                )
+              )}
+
               {/* Meter Rulers */}
               {stagePlot.showRuler && (
                 <>
@@ -917,27 +1152,38 @@ export const StagePlotEditor: React.FC<StagePlotEditorProps> = ({
                 listening={false}
               />
 
-              {/* Connections (cables stay attached dynamically!) */}
+              {/* Smart Routed Connections */}
               {stagePlot.connections.map((conn) => {
                 const from = stagePlot.shapes.find((s) => s.id === conn.fromShapeId);
                 const to = stagePlot.shapes.find((s) => s.id === conn.toShapeId);
                 if (!from || !to) return null;
-                const p1 = getAnchorPx(from, conn.fromAnchor);
-                const p2 = getAnchorPx(to, conn.toAnchor);
+                const routed = computeRoutedStageConnection(
+                  from,
+                  to,
+                  conn,
+                  stagePlot.connections,
+                  PX_PER_M,
+                  STAGE_PAD
+                );
                 const isSelected = selectedConnectionId === conn.id;
-                const mx = (p1.x + p2.x) / 2;
-                const my = (p1.y + p2.y) / 2;
+                const badgeText = [conn.label, conn.channel ? `CH ${conn.channel}` : '', conn.lengthMeters ? `${conn.lengthMeters}m` : '']
+                  .filter(Boolean)
+                  .join(' · ');
+                const badgeW = Math.min(180, Math.max(96, badgeText.length * 6.5 + 16));
+
                 return (
                   <KonvaGroup
                     key={conn.id}
-                    onClick={() => {
+                    onClick={(e) => {
+                      e.cancelBubble = true;
                       onSelectConnection(conn.id);
                       onSelectShapes([]);
                     }}
                   >
                     {conn.isArrow ? (
                       <KonvaArrow
-                        points={[p1.x, p1.y, p2.x, p2.y]}
+                        points={routed.curvePoints}
+                        tension={0.45}
                         stroke={isSelected ? '#f59e0b' : conn.color || '#14b8a6'}
                         fill={isSelected ? '#f59e0b' : conn.color || '#14b8a6'}
                         strokeWidth={isSelected ? 3.5 : 2.2}
@@ -947,30 +1193,45 @@ export const StagePlotEditor: React.FC<StagePlotEditorProps> = ({
                       />
                     ) : (
                       <KonvaLine
-                        points={[p1.x, p1.y, p2.x, p2.y]}
+                        points={routed.curvePoints}
+                        tension={0.45}
                         stroke={isSelected ? '#f59e0b' : conn.color || '#14b8a6'}
                         strokeWidth={isSelected ? 3.5 : 2.2}
                         dash={conn.dashed ? [6, 4] : undefined}
                       />
                     )}
-                    {conn.label && (
-                      <KonvaGroup x={mx - 54} y={my - 10}>
-                        <KonvaRect width={108} height={18} cornerRadius={3} fill="#141619" stroke={conn.color || '#14b8a6'} strokeWidth={1} />
-                        <KonvaText width={108} height={18} align="center" verticalAlign="middle" text={conn.label} fontSize={10} fill="#e5e7eb" />
+                    {badgeText && (
+                      <KonvaGroup x={routed.mid.x - badgeW / 2} y={routed.mid.y - 9}>
+                        <KonvaRect
+                          width={badgeW}
+                          height={18}
+                          cornerRadius={3}
+                          fill="#141619"
+                          stroke={isSelected ? '#f59e0b' : conn.color || '#14b8a6'}
+                          strokeWidth={1}
+                        />
+                        <KonvaText
+                          width={badgeW}
+                          height={18}
+                          align="center"
+                          verticalAlign="middle"
+                          text={badgeText}
+                          fontSize={10}
+                          fill="#e5e7eb"
+                        />
                       </KonvaGroup>
                     )}
                   </KonvaGroup>
                 );
               })}
 
-              {/* Shapes & Equipment */}
-              {stagePlot.shapes.map((shape) => {
+              {/* Shapes & Equipment ordered by Layers */}
+              {orderedVisibleShapes.map((shape) => {
                 const layer = layerMap.get(shape.layerId);
-                if (layer && !layer.visible) return null;
                 const isLocked = shape.locked || Boolean(layer?.locked);
                 const wPx = shape.width * PX_PER_M;
                 const hPx = shape.height * PX_PER_M;
-                const isConnectSource = connectSourceId === shape.id;
+                const isConnectSource = connectSource?.shapeId === shape.id;
 
                 return (
                   <KonvaGroup
@@ -991,6 +1252,7 @@ export const StagePlotEditor: React.FC<StagePlotEditorProps> = ({
                       e.cancelBubble = true;
                       startInlineEdit(shape);
                     }}
+                    onDragMove={(e) => handleDragMove(shape, e)}
                     onDragEnd={(e) => handleDragEnd(shape, e)}
                     onTransformEnd={(e) => handleTransformEnd(shape, e.target)}
                   >
@@ -1019,7 +1281,7 @@ export const StagePlotEditor: React.FC<StagePlotEditorProps> = ({
                       <KonvaPolygon
                         x={wPx / 2}
                         y={hPx / 2}
-                        sides={6}
+                        sides={Math.max(3, shape.sides ?? 6)}
                         radius={Math.min(wPx, hPx) / 2}
                         fill={shape.fill}
                         stroke={isConnectSource ? '#14b8a6' : shape.stroke}
@@ -1056,7 +1318,6 @@ export const StagePlotEditor: React.FC<StagePlotEditorProps> = ({
                       />
                     )}
 
-                    {/* Symbol indicator badge for technical equipment */}
                     {shape.symbol && shape.kind === 'equipment' && (
                       <KonvaRect
                         x={4}
@@ -1087,6 +1348,30 @@ export const StagePlotEditor: React.FC<StagePlotEditorProps> = ({
                   </KonvaGroup>
                 );
               })}
+
+              {/* Interactive Connection Anchor Handles when Connect tool is active */}
+              {tool === 'connect' &&
+                orderedVisibleShapes.map((shape) =>
+                  getAllShapeAnchors(shape, PX_PER_M, STAGE_PAD).map((pt) => {
+                    const activeSource =
+                      connectSource?.shapeId === shape.id && connectSource?.anchor === pt.anchor;
+                    return (
+                      <KonvaCircle
+                        key={`anc-${shape.id}-${pt.anchor}`}
+                        x={pt.x}
+                        y={pt.y}
+                        radius={activeSource ? 6.5 : 5}
+                        fill={activeSource ? '#f59e0b' : '#14b8a6'}
+                        stroke="#141619"
+                        strokeWidth={1.5}
+                        onClick={(e) => {
+                          e.cancelBubble = true;
+                          completeAnchorConnection(shape.id, pt.anchor);
+                        }}
+                      />
+                    );
+                  })
+                )}
 
               <Transformer
                 ref={transformerRef}
@@ -1125,9 +1410,8 @@ export const StagePlotEditor: React.FC<StagePlotEditorProps> = ({
             </div>
           )}
 
-          {/* Bottom hint */}
           <div className="pointer-events-none absolute bottom-2 left-3 text-[11px] text-neutral-500 bg-[#141619]/80 px-2 py-1 rounded">
-            Doble clic en cualquier bloque o forma para renombrarlo · Rueda para zoom · Arrastra para mover
+            Doble clic para renombrar · Shift+clic multiselección · Herramienta Conectar muestra puntos de anclaje
           </div>
         </div>
       </div>

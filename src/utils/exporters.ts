@@ -5,6 +5,7 @@ import { DOSSIER_LABELS } from '../i18n/translations';
 import type {
   BudgetItem,
   DiagramDocument,
+  DiagramNodeRecord,
   ExportLanguage,
   InputChannelRow,
   MaterialItem,
@@ -13,6 +14,8 @@ import type {
   StageShape,
 } from '../types/stageflow';
 import { calculateBudgetTotals, calculateMaterialPending, formatEuroES } from './calculations';
+import { parseSpreadsheetJsonToInputRows } from './inputListLogic';
+import { computeRoutedStageConnection } from './stagePlotLogic';
 
 export type DossierSectionId =
   | 'cover'
@@ -49,21 +52,27 @@ function escapeXml(str: string): string {
     .replace(/"/g, '&quot;');
 }
 
-function getShapeAnchorPoint(shape: StageShape, anchor: 'center' | 'top' | 'bottom' | 'left' | 'right' = 'center', pxPerM: number) {
-  const cx = (shape.x + shape.width / 2) * pxPerM;
-  const cy = (shape.y + shape.height / 2) * pxPerM;
-  switch (anchor) {
-    case 'top':
-      return { x: cx, y: shape.y * pxPerM };
-    case 'bottom':
-      return { x: cx, y: (shape.y + shape.height) * pxPerM };
-    case 'left':
-      return { x: shape.x * pxPerM, y: cy };
-    case 'right':
-      return { x: (shape.x + shape.width) * pxPerM, y: cy };
-    default:
-      return { x: cx, y: cy };
+function getPolygonVertices(cx: number, cy: number, radius: number, sides: number): { x: number; y: number }[] {
+  const count = Math.max(3, Math.round(sides));
+  const verts: { x: number; y: number }[] = [];
+  for (let i = 0; i < count; i++) {
+    // Konva RegularPolygon starts at top (-PI/2)
+    const angle = -Math.PI / 2 + (i * 2 * Math.PI) / count;
+    verts.push({
+      x: cx + radius * Math.cos(angle),
+      y: cy + radius * Math.sin(angle),
+    });
   }
+  return verts;
+}
+
+function orderShapesByLayers(stagePlot: StagePlotData): StageShape[] {
+  const layerOrder = new Map(stagePlot.layers.map((l, idx) => [l.id, idx]));
+  const layerVisible = new Map(stagePlot.layers.map((l) => [l.id, l.visible]));
+  return stagePlot.shapes
+    .filter((s) => layerVisible.get(s.layerId) !== false)
+    .slice()
+    .sort((a, b) => (layerOrder.get(a.layerId) ?? 999) - (layerOrder.get(b.layerId) ?? 999));
 }
 
 export function buildStagePlotSVG(stagePlot: StagePlotData): string {
@@ -76,6 +85,30 @@ export function buildStagePlotSVG(stagePlot: StagePlotData): string {
 
   const lines: string[] = [];
   lines.push(`<svg xmlns="http://www.w3.org/2000/svg" width="${totalW}" height="${totalH}" viewBox="0 0 ${totalW} ${totalH}">`);
+  lines.push('<defs>');
+  // Pre-build markers per unique arrow color
+  const markerIds = new Map<string, string>();
+  const ensureMarker = (color: string) => {
+    const clean = color || '#14b8a6';
+    if (!markerIds.has(clean)) {
+      const id = `arrow-${markerIds.size + 1}`;
+      markerIds.set(clean, id);
+      lines.push(
+        `<marker id="${id}" markerWidth="9" markerHeight="9" refX="7" refY="3.5" orient="auto" markerUnits="strokeWidth">` +
+          `<path d="M0,0 L0,7 L8,3.5 z" fill="${escapeXml(clean)}"/>` +
+        `</marker>`
+      );
+    }
+    return markerIds.get(clean)!;
+  };
+  for (const s of stagePlot.shapes) {
+    if (s.kind === 'arrow') ensureMarker(s.stroke);
+  }
+  for (const c of stagePlot.connections) {
+    if (c.isArrow) ensureMarker(c.color || '#14b8a6');
+  }
+  lines.push('</defs>');
+
   lines.push(`<rect width="${totalW}" height="${totalH}" fill="#141619"/>`);
   lines.push(`<rect x="${pad}" y="${pad}" width="${stageW}" height="${stageD}" fill="#1b1e23" stroke="#4b5563" stroke-width="2"/>`);
 
@@ -89,14 +122,13 @@ export function buildStagePlotSVG(stagePlot: StagePlotData): string {
     }
   }
 
-  // Ruler dimensions
+  lines.push(`<line x1="${pad + stageW / 2}" y1="${pad}" x2="${pad + stageW / 2}" y2="${pad + stageD}" stroke="#334155" stroke-width="1" stroke-dasharray="5 5"/>`);
   lines.push(`<text x="${pad + stageW / 2}" y="${pad - 14}" fill="#9ca3af" font-size="13" font-family="sans-serif" text-anchor="middle">${stagePlot.stageWidthMeters.toFixed(1)} m</text>`);
   lines.push(`<text x="${pad - 16}" y="${pad + stageD / 2}" fill="#9ca3af" font-size="13" font-family="sans-serif" text-anchor="middle" transform="rotate(-90 ${pad - 16} ${pad + stageD / 2})">${stagePlot.stageDepthMeters.toFixed(1)} m</text>`);
 
-  const layerVisible = new Map(stagePlot.layers.map((l) => [l.id, l.visible]));
+  const orderedShapes = orderShapesByLayers(stagePlot);
 
-  for (const shape of stagePlot.shapes) {
-    if (layerVisible.get(shape.layerId) === false) continue;
+  for (const shape of orderedShapes) {
     const sx = pad + shape.x * pxPerM;
     const sy = pad + shape.y * pxPerM;
     const sw = shape.width * pxPerM;
@@ -105,23 +137,32 @@ export function buildStagePlotSVG(stagePlot: StagePlotData): string {
     const cy = sy + sh / 2;
     const transform = shape.rotation ? ` transform="rotate(${shape.rotation} ${cx} ${cy})"` : '';
 
-    lines.push(`<g opacity="${shape.opacity}"${transform}>`);
+    lines.push(`<g opacity="${shape.opacity ?? 1}"${transform}>`);
     if (shape.kind === 'circle' || shape.kind === 'ellipse') {
-      lines.push(`<ellipse cx="${cx}" cy="${cy}" rx="${sw / 2}" ry="${sh / 2}" fill="${shape.fill}" stroke="${shape.stroke}" stroke-width="${shape.strokeWidth}"/>`);
+      const rx = shape.kind === 'circle' ? Math.min(sw, sh) / 2 : sw / 2;
+      const ry = shape.kind === 'circle' ? Math.min(sw, sh) / 2 : sh / 2;
+      lines.push(`<ellipse cx="${cx}" cy="${cy}" rx="${rx}" ry="${ry}" fill="${shape.fill}" stroke="${shape.stroke}" stroke-width="${shape.strokeWidth}"/>`);
+    } else if (shape.kind === 'polygon') {
+      const verts = getPolygonVertices(cx, cy, Math.min(sw, sh) / 2, shape.sides ?? 6);
+      const ptsAttr = verts.map((v) => `${v.x.toFixed(1)},${v.y.toFixed(1)}`).join(' ');
+      lines.push(`<polygon points="${ptsAttr}" fill="${shape.fill}" stroke="${shape.stroke}" stroke-width="${shape.strokeWidth}"/>`);
     } else if (shape.kind === 'line' || shape.kind === 'arrow') {
-      const pts = shape.points && shape.points.length >= 4 ? shape.points : [0, 0, shape.width, shape.height];
-      const x1 = sx + pts[0] * pxPerM;
-      const y1 = sy + pts[1] * pxPerM;
-      const x2 = sx + pts[2] * pxPerM;
-      const y2 = sy + pts[3] * pxPerM;
-      lines.push(`<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${shape.stroke}" stroke-width="${Math.max(2, shape.strokeWidth)}"/>`);
+      const pts = shape.points && shape.points.length >= 4 ? shape.points : [0, 0, shape.width, 0];
+      const polyPts: string[] = [];
+      for (let i = 0; i < pts.length - 1; i += 2) {
+        polyPts.push(`${(sx + pts[i] * pxPerM).toFixed(1)},${(sy + pts[i + 1] * pxPerM).toFixed(1)}`);
+      }
+      const markerAttr = shape.kind === 'arrow' ? ` marker-end="url(#${ensureMarker(shape.stroke)})"` : '';
+      lines.push(`<polyline points="${polyPts.join(' ')}" fill="none" stroke="${shape.stroke}" stroke-width="${Math.max(2, shape.strokeWidth)}"${markerAttr}/>`);
+    } else if (shape.kind === 'image' && shape.imageDataUrl) {
+      lines.push(`<image href="${escapeXml(shape.imageDataUrl)}" x="${sx}" y="${sy}" width="${sw}" height="${sh}" preserveAspectRatio="xMidYMid meet"/>`);
     } else if (shape.kind === 'text') {
-      lines.push(`<text x="${sx}" y="${sy + shape.fontSize}" fill="${shape.textColor}" font-size="${shape.fontSize}" font-family="sans-serif" font-weight="600">${escapeXml(shape.name)}</text>`);
+      lines.push(`<text x="${cx}" y="${cy + (shape.fontSize || 12) / 3}" fill="${shape.textColor || '#f8fafc'}" font-size="${shape.fontSize || 12}" font-family="sans-serif" font-weight="600" text-anchor="middle">${escapeXml(shape.name)}</text>`);
     } else {
       lines.push(`<rect x="${sx}" y="${sy}" width="${sw}" height="${sh}" rx="4" fill="${shape.fill}" stroke="${shape.stroke}" stroke-width="${shape.strokeWidth}"/>`);
     }
 
-    if (shape.kind !== 'text' && shape.name) {
+    if (shape.kind !== 'text' && shape.kind !== 'line' && shape.kind !== 'arrow' && shape.name) {
       lines.push(
         `<text x="${cx}" y="${cy + 4}" fill="${shape.textColor || '#f8fafc'}" font-size="${shape.fontSize || 11}" font-family="sans-serif" font-weight="600" text-anchor="middle">${escapeXml(shape.name)}</text>`
       );
@@ -133,18 +174,20 @@ export function buildStagePlotSVG(stagePlot: StagePlotData): string {
     const fromShape = stagePlot.shapes.find((s) => s.id === conn.fromShapeId);
     const toShape = stagePlot.shapes.find((s) => s.id === conn.toShapeId);
     if (!fromShape || !toShape) continue;
-    const p1 = getShapeAnchorPoint(fromShape, conn.fromAnchor, pxPerM);
-    const p2 = getShapeAnchorPoint(toShape, conn.toAnchor, pxPerM);
-    const x1 = pad + p1.x;
-    const y1 = pad + p1.y;
-    const x2 = pad + p2.x;
-    const y2 = pad + p2.y;
-    lines.push(`<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${conn.color || '#14b8a6'}" stroke-width="2" ${conn.dashed ? 'stroke-dasharray="6 4"' : ''}/>`);
-    if (conn.label) {
-      const mx = (x1 + x2) / 2;
-      const my = (y1 + y2) / 2;
-      lines.push(`<rect x="${mx - 52}" y="${my - 10}" width="104" height="18" rx="3" fill="#141619" stroke="${conn.color || '#14b8a6'}" stroke-width="1"/>`);
-      lines.push(`<text x="${mx}" y="${my + 3}" fill="#e5e7eb" font-size="10" font-family="sans-serif" text-anchor="middle">${escapeXml(conn.label)}</text>`);
+    const routed = computeRoutedStageConnection(fromShape, toShape, conn, stagePlot.connections, pxPerM, pad);
+    const color = conn.color || '#14b8a6';
+    const markerAttr = conn.isArrow ? ` marker-end="url(#${ensureMarker(color)})"` : '';
+    const dashAttr = conn.dashed ? ' stroke-dasharray="6 4"' : '';
+    lines.push(
+      `<path d="M${routed.p1.x.toFixed(1)},${routed.p1.y.toFixed(1)} Q${routed.mid.x.toFixed(1)},${routed.mid.y.toFixed(1)} ${routed.p2.x.toFixed(1)},${routed.p2.y.toFixed(1)}" fill="none" stroke="${escapeXml(color)}" stroke-width="2.2"${dashAttr}${markerAttr}/>`
+    );
+    const badgeText = [conn.label, conn.channel ? `CH ${conn.channel}` : '', conn.lengthMeters ? `${conn.lengthMeters}m` : '']
+      .filter(Boolean)
+      .join(' · ');
+    if (badgeText) {
+      const w = Math.min(180, Math.max(88, badgeText.length * 6.5 + 16));
+      lines.push(`<rect x="${routed.mid.x - w / 2}" y="${routed.mid.y - 10}" width="${w}" height="18" rx="3" fill="#141619" stroke="${escapeXml(color)}" stroke-width="1"/>`);
+      lines.push(`<text x="${routed.mid.x}" y="${routed.mid.y + 3}" fill="#e5e7eb" font-size="10" font-family="sans-serif" text-anchor="middle">${escapeXml(badgeText)}</text>`);
     }
   }
 
@@ -152,6 +195,36 @@ export function buildStagePlotSVG(stagePlot: StagePlotData): string {
   lines.push(`<text x="${pad + stageW / 2}" y="${audY}" fill="#f59e0b" font-size="13" font-family="sans-serif" font-weight="700" text-anchor="middle" letter-spacing="3">${escapeXml(stagePlot.stageOrientationLabel || 'PÚBLICO')}</text>`);
   lines.push('</svg>');
   return lines.join('\n');
+}
+
+function loadImageElement(src: string): Promise<HTMLImageElement | null> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = src;
+  });
+}
+
+function drawCanvasArrowhead(
+  ctx: CanvasRenderingContext2D,
+  fromX: number,
+  fromY: number,
+  toX: number,
+  toY: number,
+  color: string,
+  size = 9
+) {
+  const angle = Math.atan2(toY - fromY, toX - fromX);
+  ctx.save();
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(toX, toY);
+  ctx.lineTo(toX - size * Math.cos(angle - Math.PI / 6), toY - size * Math.sin(angle - Math.PI / 6));
+  ctx.lineTo(toX - size * Math.cos(angle + Math.PI / 6), toY - size * Math.sin(angle + Math.PI / 6));
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
 }
 
 export async function renderStagePlotOffscreenPNG(stagePlot: StagePlotData): Promise<{ dataUrl: string; width: number; height: number }> {
@@ -208,10 +281,20 @@ export async function renderStagePlotOffscreenPNG(stagePlot: StagePlotData): Pro
   ctx.fillText(`${stagePlot.stageDepthMeters.toFixed(1)} m`, 0, 0);
   ctx.restore();
 
-  const layerVisible = new Map(stagePlot.layers.map((l) => [l.id, l.visible]));
+  const orderedShapes = orderShapesByLayers(stagePlot);
 
-  for (const shape of stagePlot.shapes) {
-    if (layerVisible.get(shape.layerId) === false) continue;
+  // Preload image shapes concurrently
+  const imageCache = new Map<string, HTMLImageElement>();
+  await Promise.all(
+    orderedShapes
+      .filter((s) => s.kind === 'image' && s.imageDataUrl)
+      .map(async (s) => {
+        const img = await loadImageElement(s.imageDataUrl!);
+        if (img) imageCache.set(s.id, img);
+      })
+  );
+
+  for (const shape of orderedShapes) {
     const sx = pad + shape.x * pxPerM;
     const sy = pad + shape.y * pxPerM;
     const sw = shape.width * pxPerM;
@@ -228,21 +311,59 @@ export async function renderStagePlotOffscreenPNG(stagePlot: StagePlotData): Pro
     }
 
     if (shape.kind === 'circle' || shape.kind === 'ellipse') {
+      const rx = shape.kind === 'circle' ? Math.min(sw, sh) / 2 : sw / 2;
+      const ry = shape.kind === 'circle' ? Math.min(sw, sh) / 2 : sh / 2;
       ctx.beginPath();
-      ctx.ellipse(cx, cy, Math.max(4, sw / 2), Math.max(4, sh / 2), 0, 0, Math.PI * 2);
+      ctx.ellipse(cx, cy, Math.max(4, rx), Math.max(4, ry), 0, 0, Math.PI * 2);
+      ctx.fillStyle = shape.fill;
+      ctx.fill();
+      ctx.strokeStyle = shape.stroke;
+      ctx.lineWidth = shape.strokeWidth;
+      ctx.stroke();
+    } else if (shape.kind === 'polygon') {
+      const verts = getPolygonVertices(cx, cy, Math.min(sw, sh) / 2, shape.sides ?? 6);
+      ctx.beginPath();
+      verts.forEach((v, idx) => {
+        if (idx === 0) ctx.moveTo(v.x, v.y);
+        else ctx.lineTo(v.x, v.y);
+      });
+      ctx.closePath();
       ctx.fillStyle = shape.fill;
       ctx.fill();
       ctx.strokeStyle = shape.stroke;
       ctx.lineWidth = shape.strokeWidth;
       ctx.stroke();
     } else if (shape.kind === 'line' || shape.kind === 'arrow') {
-      const pts = shape.points && shape.points.length >= 4 ? shape.points : [0, 0, shape.width, shape.height];
+      const pts = shape.points && shape.points.length >= 4 ? shape.points : [0, 0, shape.width, 0];
       ctx.beginPath();
-      ctx.moveTo(sx + pts[0] * pxPerM, sy + pts[1] * pxPerM);
-      ctx.lineTo(sx + pts[2] * pxPerM, sy + pts[3] * pxPerM);
+      for (let i = 0; i < pts.length - 1; i += 2) {
+        const px = sx + pts[i] * pxPerM;
+        const py = sy + pts[i + 1] * pxPerM;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
       ctx.strokeStyle = shape.stroke;
       ctx.lineWidth = Math.max(2, shape.strokeWidth);
       ctx.stroke();
+      if (shape.kind === 'arrow' && pts.length >= 4) {
+        const len = pts.length;
+        drawCanvasArrowhead(
+          ctx,
+          sx + pts[len - 4] * pxPerM,
+          sy + pts[len - 3] * pxPerM,
+          sx + pts[len - 2] * pxPerM,
+          sy + pts[len - 1] * pxPerM,
+          shape.stroke
+        );
+      }
+    } else if (shape.kind === 'image') {
+      const img = imageCache.get(shape.id);
+      if (img) {
+        const ratio = Math.min(sw / Math.max(1, img.width), sh / Math.max(1, img.height));
+        const dw = img.width * ratio;
+        const dh = img.height * ratio;
+        ctx.drawImage(img, cx - dw / 2, cy - dh / 2, dw, dh);
+      }
     } else if (shape.kind !== 'text') {
       ctx.fillStyle = shape.fill;
       ctx.strokeStyle = shape.stroke;
@@ -251,7 +372,7 @@ export async function renderStagePlotOffscreenPNG(stagePlot: StagePlotData): Pro
       ctx.strokeRect(sx, sy, sw, sh);
     }
 
-    if (shape.name) {
+    if (shape.kind !== 'line' && shape.kind !== 'arrow' && shape.name) {
       ctx.fillStyle = shape.textColor || '#f8fafc';
       ctx.font = `600 ${Math.max(10, shape.fontSize || 11)}px sans-serif`;
       ctx.textAlign = 'center';
@@ -265,32 +386,33 @@ export async function renderStagePlotOffscreenPNG(stagePlot: StagePlotData): Pro
     const fromShape = stagePlot.shapes.find((s) => s.id === conn.fromShapeId);
     const toShape = stagePlot.shapes.find((s) => s.id === conn.toShapeId);
     if (!fromShape || !toShape) continue;
-    const p1 = getShapeAnchorPoint(fromShape, conn.fromAnchor, pxPerM);
-    const p2 = getShapeAnchorPoint(toShape, conn.toAnchor, pxPerM);
-    const x1 = pad + p1.x;
-    const y1 = pad + p1.y;
-    const x2 = pad + p2.x;
-    const y2 = pad + p2.y;
+    const routed = computeRoutedStageConnection(fromShape, toShape, conn, stagePlot.connections, pxPerM, pad);
+    const color = conn.color || '#14b8a6';
     ctx.save();
-    ctx.strokeStyle = conn.color || '#14b8a6';
+    ctx.strokeStyle = color;
     ctx.lineWidth = 2.2;
     if (conn.dashed) ctx.setLineDash([6, 4]);
     ctx.beginPath();
-    ctx.moveTo(x1, y1);
-    ctx.lineTo(x2, y2);
+    ctx.moveTo(routed.p1.x, routed.p1.y);
+    ctx.quadraticCurveTo(routed.mid.x, routed.mid.y, routed.p2.x, routed.p2.y);
     ctx.stroke();
-    if (conn.label) {
-      ctx.setLineDash([]);
-      const mx = (x1 + x2) / 2;
-      const my = (y1 + y2) / 2;
+    ctx.setLineDash([]);
+    if (conn.isArrow) {
+      drawCanvasArrowhead(ctx, routed.mid.x, routed.mid.y, routed.p2.x, routed.p2.y, color, 8);
+    }
+    const badgeText = [conn.label, conn.channel ? `CH ${conn.channel}` : '', conn.lengthMeters ? `${conn.lengthMeters}m` : '']
+      .filter(Boolean)
+      .join(' · ');
+    if (badgeText) {
+      const bw = Math.min(180, Math.max(94, badgeText.length * 6.5 + 16));
       ctx.fillStyle = '#141619';
-      ctx.fillRect(mx - 54, my - 9, 108, 18);
-      ctx.strokeRect(mx - 54, my - 9, 108, 18);
+      ctx.fillRect(routed.mid.x - bw / 2, routed.mid.y - 9, bw, 18);
+      ctx.strokeRect(routed.mid.x - bw / 2, routed.mid.y - 9, bw, 18);
       ctx.fillStyle = '#e5e7eb';
       ctx.font = '500 10px sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(conn.label, mx, my, 100);
+      ctx.fillText(badgeText, routed.mid.x, routed.mid.y, bw - 8);
     }
     ctx.restore();
   }
@@ -304,20 +426,123 @@ export async function renderStagePlotOffscreenPNG(stagePlot: StagePlotData): Pro
   return { dataUrl: canvas.toDataURL('image/png'), width: totalW, height: totalH };
 }
 
-export async function renderDiagramOffscreenPNG(diagram: DiagramDocument): Promise<{ dataUrl: string; width: number; height: number } | null> {
-  if (diagram.nodes.length === 0) return null;
+/**
+ * Computes exact port handle coordinates matching EquipmentBlockNode layout in DiagramEditor.
+ */
+export function getDiagramPortCoords(
+  node: DiagramNodeRecord,
+  portId: string | undefined,
+  ox = 0,
+  oy = 0,
+  fallbackSide: 'left' | 'right' = 'right'
+): { x: number; y: number } {
+  const nw = node.data.width || 220;
+  const ports = node.data.ports || [];
+  const headerH = node.data.description && node.data.kind !== 'circle' ? 46 : 36;
+  const rowH = 22;
+  const neededH = Math.max(node.data.height || 120, headerH + ports.length * rowH + 14);
+
+  const idx = portId ? ports.findIndex((p) => p.id === portId) : -1;
+  if (idx >= 0) {
+    const port = ports[idx];
+    const isLeft = port.direction === 'in';
+    return {
+      x: ox + node.position.x + (isLeft ? 0 : nw),
+      y: oy + node.position.y + headerH + idx * rowH + rowH / 2,
+    };
+  }
+  return {
+    x: ox + node.position.x + (fallbackSide === 'left' ? 0 : nw),
+    y: oy + node.position.y + neededH / 2,
+  };
+}
+
+function computeDiagramBounds(diagram: DiagramDocument) {
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
   for (const n of diagram.nodes) {
+    const nw = n.data.width || 220;
+    const nh = Math.max(n.data.height || 120, 48 + (n.data.ports?.length || 0) * 22);
     minX = Math.min(minX, n.position.x);
     minY = Math.min(minY, n.position.y);
-    maxX = Math.max(maxX, n.position.x + (n.data.width || 200));
-    maxY = Math.max(maxY, n.position.y + (n.data.height || 140));
+    maxX = Math.max(maxX, n.position.x + nw);
+    maxY = Math.max(maxY, n.position.y + nh);
   }
   const pad = 48;
-  const w = Math.max(400, Math.round(maxX - minX + pad * 2));
-  const h = Math.max(260, Math.round(maxY - minY + pad * 2));
-  const ox = -minX + pad;
-  const oy = -minY + pad;
+  const w = Math.max(460, Math.round(maxX - minX + pad * 2));
+  const h = Math.max(280, Math.round(maxY - minY + pad * 2));
+  return { ox: -minX + pad, oy: -minY + pad, w, h };
+}
+
+export function buildDiagramSVG(diagram: DiagramDocument): string {
+  if (diagram.nodes.length === 0) {
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="480" height="240" viewBox="0 0 480 240"><rect width="480" height="240" fill="#141619"/><text x="240" y="120" fill="#9ca3af" font-size="14" font-family="sans-serif" text-anchor="middle">${escapeXml(diagram.name)}</text></svg>`;
+  }
+  const { ox, oy, w, h } = computeDiagramBounds(diagram);
+  const lines: string[] = [];
+  lines.push(`<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">`);
+  lines.push(`<rect width="${w}" height="${h}" fill="#141619"/>`);
+
+  // Edges connected to exact port handle coords
+  for (const edge of diagram.edges) {
+    const src = diagram.nodes.find((n) => n.id === edge.source);
+    const dst = diagram.nodes.find((n) => n.id === edge.target);
+    if (!src || !dst) continue;
+    const p1 = getDiagramPortCoords(src, edge.sourceHandle || edge.data?.sourcePortId, ox, oy, 'right');
+    const p2 = getDiagramPortCoords(dst, edge.targetHandle || edge.data?.targetPortId, ox, oy, 'left');
+    const color = edge.data?.color || '#14b8a6';
+    const c1x = p1.x + Math.max(45, Math.abs(p2.x - p1.x) * 0.4);
+    const c2x = p2.x - Math.max(45, Math.abs(p2.x - p1.x) * 0.4);
+    lines.push(
+      `<path d="M${p1.x},${p1.y} C${c1x},${p1.y} ${c2x},${p2.y} ${p2.x},${p2.y}" fill="none" stroke="${escapeXml(color)}" stroke-width="2.2"/>`
+    );
+    const labelText = [edge.data?.label, edge.data?.cableType, edge.data?.channel ? `CH ${edge.data.channel}` : '']
+      .filter(Boolean)
+      .join(' · ');
+    if (labelText) {
+      const mx = (p1.x + p2.x) / 2;
+      const my = (p1.y + p2.y) / 2;
+      const bw = Math.min(190, Math.max(96, labelText.length * 6.3 + 16));
+      lines.push(`<rect x="${mx - bw / 2}" y="${my - 10}" width="${bw}" height="18" rx="3" fill="#1b1e23" stroke="${escapeXml(color)}" stroke-width="1"/>`);
+      lines.push(`<text x="${mx}" y="${my + 3}" fill="#e5e7eb" font-size="10" font-family="monospace" text-anchor="middle">${escapeXml(labelText)}</text>`);
+    }
+  }
+
+  for (const node of diagram.nodes) {
+    const nx = ox + node.position.x;
+    const ny = oy + node.position.y;
+    const nw = node.data.width || 220;
+    const ports = node.data.ports || [];
+    const headerH = node.data.description && node.data.kind !== 'circle' ? 46 : 36;
+    const rowH = 22;
+    const nh = Math.max(node.data.height || 120, headerH + ports.length * rowH + 14);
+    const rx = node.data.kind === 'circle' ? Math.min(nw, nh) / 2 : 6;
+
+    lines.push(`<rect x="${nx}" y="${ny}" width="${nw}" height="${nh}" rx="${rx}" fill="${escapeXml(node.data.color || '#1b1e23')}" stroke="${escapeXml(node.data.borderColor || '#3f4652')}" stroke-width="2"/>`);
+    lines.push(`<text x="${nx + 12}" y="${ny + 20}" fill="#f8fafc" font-size="12" font-family="sans-serif" font-weight="700">${escapeXml(node.data.label)}</text>`);
+    if (node.data.description && node.data.kind !== 'circle') {
+      lines.push(`<text x="${nx + 12}" y="${ny + 34}" fill="#9ca3af" font-size="10" font-family="sans-serif">${escapeXml(node.data.description)}</text>`);
+    }
+
+    ports.forEach((p, idx) => {
+      const py = ny + headerH + idx * rowH + rowH / 2;
+      const isLeft = p.direction === 'in';
+      const hx = isLeft ? nx : nx + nw;
+      lines.push(`<circle cx="${hx}" cy="${py}" r="4" fill="#f59e0b" stroke="#141619" stroke-width="1.5"/>`);
+      const textX = isLeft ? nx + 12 : nx + nw - 12;
+      const anchor = isLeft ? 'start' : 'end';
+      lines.push(
+        `<text x="${textX}" y="${py + 3}" fill="#d1d5db" font-size="10" font-family="monospace" text-anchor="${anchor}">${escapeXml(`${p.name} (${p.connectorType})`)}</text>`
+      );
+    });
+  }
+
+  lines.push('</svg>');
+  return lines.join('\n');
+}
+
+export async function renderDiagramOffscreenPNG(diagram: DiagramDocument): Promise<{ dataUrl: string; width: number; height: number } | null> {
+  if (diagram.nodes.length === 0) return null;
+  const { ox, oy, w, h } = computeDiagramBounds(diagram);
 
   const canvas = document.createElement('canvas');
   canvas.width = w;
@@ -328,41 +553,49 @@ export async function renderDiagramOffscreenPNG(diagram: DiagramDocument): Promi
   ctx.fillStyle = '#141619';
   ctx.fillRect(0, 0, w, h);
 
-  // Edges first
+  // Edges connected to exact port handles
   for (const edge of diagram.edges) {
     const src = diagram.nodes.find((n) => n.id === edge.source);
     const dst = diagram.nodes.find((n) => n.id === edge.target);
     if (!src || !dst) continue;
-    const x1 = ox + src.position.x + (src.data.width || 200);
-    const y1 = oy + src.position.y + (src.data.height || 140) / 2;
-    const x2 = ox + dst.position.x;
-    const y2 = oy + dst.position.y + (dst.data.height || 140) / 2;
+    const p1 = getDiagramPortCoords(src, edge.sourceHandle || edge.data?.sourcePortId, ox, oy, 'right');
+    const p2 = getDiagramPortCoords(dst, edge.targetHandle || edge.data?.targetPortId, ox, oy, 'left');
+    const c1x = p1.x + Math.max(45, Math.abs(p2.x - p1.x) * 0.4);
+    const c2x = p2.x - Math.max(45, Math.abs(p2.x - p1.x) * 0.4);
 
     ctx.strokeStyle = edge.data?.color || '#14b8a6';
     ctx.lineWidth = 2.2;
     ctx.beginPath();
-    ctx.moveTo(x1, y1);
-    ctx.bezierCurveTo(x1 + 60, y1, x2 - 60, y2, x2, y2);
+    ctx.moveTo(p1.x, p1.y);
+    ctx.bezierCurveTo(c1x, p1.y, c2x, p2.y, p2.x, p2.y);
     ctx.stroke();
 
-    if (edge.data?.label) {
-      const mx = (x1 + x2) / 2;
-      const my = (y1 + y2) / 2;
+    const labelText = [edge.data?.label, edge.data?.cableType, edge.data?.channel ? `CH ${edge.data.channel}` : '']
+      .filter(Boolean)
+      .join(' · ');
+    if (labelText) {
+      const mx = (p1.x + p2.x) / 2;
+      const my = (p1.y + p2.y) / 2;
+      const bw = Math.min(180, Math.max(96, labelText.length * 6.3 + 16));
       ctx.fillStyle = '#1b1e23';
-      ctx.fillRect(mx - 58, my - 9, 116, 18);
+      ctx.fillRect(mx - bw / 2, my - 9, bw, 18);
+      ctx.strokeRect(mx - bw / 2, my - 9, bw, 18);
       ctx.fillStyle = '#e5e7eb';
       ctx.font = '500 10px sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(edge.data.label, mx, my, 110);
+      ctx.fillText(labelText, mx, my, bw - 8);
     }
   }
 
   for (const node of diagram.nodes) {
     const nx = ox + node.position.x;
     const ny = oy + node.position.y;
-    const nw = node.data.width || 200;
-    const nh = node.data.height || 140;
+    const nw = node.data.width || 220;
+    const ports = node.data.ports || [];
+    const headerH = node.data.description && node.data.kind !== 'circle' ? 46 : 36;
+    const rowH = 22;
+    const nh = Math.max(node.data.height || 120, headerH + ports.length * rowH + 14);
 
     ctx.fillStyle = node.data.color || '#1e222a';
     ctx.strokeStyle = node.data.borderColor || '#4b5563';
@@ -376,16 +609,87 @@ export async function renderDiagramOffscreenPNG(diagram: DiagramDocument): Promi
     ctx.textBaseline = 'top';
     ctx.fillText(node.data.label, nx + 10, ny + 10, nw - 20);
 
-    const ports = node.data.ports || [];
-    ctx.font = '500 10px monospace';
-    ports.slice(0, 6).forEach((p, idx) => {
-      const py = ny + 34 + idx * 18;
+    if (node.data.description && node.data.kind !== 'circle') {
       ctx.fillStyle = '#9ca3af';
-      ctx.fillText(`${p.direction.toUpperCase()} · ${p.name} (${p.connectorType})`, nx + 10, py, nw - 20);
+      ctx.font = '400 10px sans-serif';
+      ctx.fillText(node.data.description, nx + 10, ny + 26, nw - 20);
+    }
+
+    ctx.font = '500 10px monospace';
+    ctx.textBaseline = 'middle';
+    ports.forEach((p, idx) => {
+      const py = ny + headerH + idx * rowH + rowH / 2;
+      const isLeft = p.direction === 'in';
+      const hx = isLeft ? nx : nx + nw;
+
+      ctx.fillStyle = '#f59e0b';
+      ctx.beginPath();
+      ctx.arc(hx, py, 4, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#d1d5db';
+      ctx.textAlign = isLeft ? 'left' : 'right';
+      ctx.fillText(`${p.name} (${p.connectorType})`, isLeft ? nx + 10 : nx + nw - 10, py, nw - 24);
     });
   }
 
   return { dataUrl: canvas.toDataURL('image/png'), width: w, height: h };
+}
+
+export async function exportDiagramToPDF(diagram: DiagramDocument): Promise<void> {
+  const rendered = await renderDiagramOffscreenPNG(diagram);
+  const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
+  const pageW = doc.internal.pageSize.getWidth();
+  const pageH = doc.internal.pageSize.getHeight();
+  const margin = 14;
+
+  doc.setFontSize(14);
+  doc.setTextColor(20, 22, 25);
+  doc.text(`Diagrama técnico: ${diagram.name}`, margin, 14);
+
+  let tableStartY = 22;
+  if (rendered && rendered.dataUrl) {
+    const availW = pageW - margin * 2;
+    const availH = pageH - 65;
+    const ratio = Math.min(availW / rendered.width, availH / rendered.height);
+    const drawW = rendered.width * ratio;
+    const drawH = rendered.height * ratio;
+    doc.addImage(rendered.dataUrl, 'PNG', margin + (availW - drawW) / 2, 20, drawW, drawH);
+    tableStartY = 24 + drawH;
+  }
+
+  if (diagram.edges.length > 0) {
+    if (tableStartY > pageH - 42) {
+      doc.addPage();
+      tableStartY = 18;
+    }
+    autoTable(doc, {
+      startY: tableStartY,
+      margin: { left: margin, right: margin },
+      styles: { fontSize: 8.5, cellPadding: 2 },
+      headStyles: { fillColor: [20, 22, 25], textColor: [245, 158, 11] },
+      head: [['Origen', 'Puerto Origen', 'Destino', 'Puerto Destino', 'Cable', 'Canal', 'Long. (m)', 'Etiqueta']],
+      body: diagram.edges.map((e) => {
+        const src = diagram.nodes.find((n) => n.id === e.source);
+        const dst = diagram.nodes.find((n) => n.id === e.target);
+        const sp = src?.data.ports.find((p) => p.id === (e.sourceHandle || e.data.sourcePortId));
+        const tp = dst?.data.ports.find((p) => p.id === (e.targetHandle || e.data.targetPortId));
+        return [
+          src?.data.label ?? e.source,
+          sp?.name ?? '-',
+          dst?.data.label ?? e.target,
+          tp?.name ?? '-',
+          e.data.cableType,
+          e.data.channel || '-',
+          String(e.data.lengthMeters || 0),
+          e.data.label || '-',
+        ];
+      }),
+    });
+  }
+
+  const safe = (diagram.name || 'Diagrama').replace(/[^a-zA-Z0-9_-]+/g, '_');
+  doc.save(`${safe}.pdf`);
 }
 
 export function exportInputListToXLSX(rows: InputChannelRow[], customCols: string[], filename: string): void {
@@ -432,36 +736,15 @@ export function exportInputListToCSV(rows: InputChannelRow[], customCols: string
   downloadTextFile(csvLines.join('\n'), filename.endsWith('.csv') ? filename : `${filename}.csv`, 'text/csv;charset=utf-8;');
 }
 
-export async function importInputListFromSpreadsheet(file: File): Promise<Omit<InputChannelRow, 'id'>[]> {
+export async function importInputListFromSpreadsheet(
+  file: File,
+  existingCustomCols: string[] = []
+): Promise<{ rows: Omit<InputChannelRow, 'id'>[]; detectedCustomColumns: string[] }> {
   const buf = await file.arrayBuffer();
   const wb = XLSX.read(buf, { type: 'array' });
   const sheet = wb.Sheets[wb.SheetNames[0]];
   const json = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: '' });
-  return json.map((row, idx) => {
-    const pick = (...keys: string[]) => {
-      for (const k of keys) {
-        const match = Object.keys(row).find((rk) => rk.toLowerCase().trim() === k.toLowerCase());
-        if (match && row[match] !== undefined) return String(row[match]);
-      }
-      return '';
-    };
-    const phantomRaw = pick('Phantom 48V', '48V', 'Phantom').toLowerCase();
-    return {
-      ch: pick('CH', 'Canal', 'Channel') || String(idx + 1),
-      instrument: pick('Instrumento', 'Instrument', 'Fuente', 'Source'),
-      musician: pick('Músico', 'Musician', 'Artista'),
-      micBrand: pick('Micrófono', 'Microfono', 'Mic', 'Marca'),
-      model: pick('Modelo', 'Model'),
-      micType: pick('Tipo', 'Type'),
-      di: pick('DI'),
-      stand: pick('Pie', 'Stand'),
-      connection: pick('Conexión', 'Conexion', 'Connection', 'Patch'),
-      phantom48v: ['sí', 'si', 'yes', 'true', '1', '48v', 'x'].includes(phantomRaw),
-      stagePosition: pick('Stage Position', 'Posición', 'Posicion'),
-      monitor: pick('Monitor', 'Monitores', 'Aux'),
-      notes: pick('Observaciones', 'Notes', 'Notas'),
-    };
-  });
+  return parseSpreadsheetJsonToInputRows(json, existingCustomCols);
 }
 
 export function exportInventoryToXLSX(items: MaterialItem[], filename: string): void {
@@ -528,20 +811,29 @@ export async function generateTechnicalDossierPDF(params: {
   const pageW = doc.internal.pageSize.getWidth();
   const pageH = doc.internal.pageSize.getHeight();
   const margin = 16;
+  const bottomLimit = pageH - 20;
   const tocEntries: { title: string; page: number }[] = [];
 
+  let y = 22;
+
   const ensureSpace = (neededMm: number) => {
-    const curY = (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? y;
-    if (curY + neededMm > pageH - 22) {
+    if (y + neededMm > bottomLimit) {
       doc.addPage();
-      y = 24;
+      y = 22;
     }
   };
 
-  let y = 24;
+  const readTableFinalY = (fallback: number): number => {
+    const finalY = (doc as unknown as { lastAutoTable?: { finalY?: number } }).lastAutoTable?.finalY;
+    return typeof finalY === 'number' && Number.isFinite(finalY) ? finalY : fallback;
+  };
+
+  const hasCover = sections.includes('cover');
+  const nonCoverSections = sections.filter((s) => s !== 'cover');
+  const includeToc = nonCoverSections.length >= 2;
 
   // 1. COVER
-  if (sections.includes('cover')) {
+  if (hasCover) {
     doc.setFillColor(20, 22, 25);
     doc.rect(0, 0, pageW, pageH, 'F');
     doc.setFillColor(245, 158, 11);
@@ -549,7 +841,12 @@ export async function generateTechnicalDossierPDF(params: {
 
     if (project.technicalRider.logoDataUrl) {
       try {
-        doc.addImage(project.technicalRider.logoDataUrl, 'PNG', pageW - margin - 34, 22, 34, 34);
+        const props = doc.getImageProperties(project.technicalRider.logoDataUrl);
+        const maxLogo = 34;
+        const ratio = Math.min(maxLogo / Math.max(1, props.width), maxLogo / Math.max(1, props.height));
+        const lw = props.width * ratio;
+        const lh = props.height * ratio;
+        doc.addImage(project.technicalRider.logoDataUrl, props.fileType || 'PNG', pageW - margin - lw, 22, lw, lh);
       } catch {
         // ignore invalid image
       }
@@ -590,20 +887,21 @@ export async function generateTechnicalDossierPDF(params: {
       body: metaRows,
     });
 
-    doc.addPage();
-    y = 24;
+    if (nonCoverSections.length > 0) {
+      doc.addPage();
+      y = 22;
+    }
   }
 
-  // Reserve TOC page if more than 1 content section
-  const tocPageNumber = doc.getNumberOfPages();
-  doc.addPage();
-  y = 24;
+  let tocPageNumber: number | null = null;
+  if (includeToc) {
+    tocPageNumber = doc.getNumberOfPages();
+    doc.addPage();
+    y = 22;
+  }
 
   const addSectionHeader = (title: string) => {
-    if (y > pageH - 40) {
-      doc.addPage();
-      y = 24;
-    }
+    ensureSpace(26);
     tocEntries.push({ title, page: doc.getNumberOfPages() });
     doc.setDrawColor(245, 158, 11);
     doc.setLineWidth(0.6);
@@ -616,14 +914,12 @@ export async function generateTechnicalDossierPDF(params: {
     y += 9;
   };
 
-  for (const sec of sections) {
-    if (sec === 'cover') continue;
-
+  for (const sec of nonCoverSections) {
     if (sec === 'general') {
       addSectionHeader(L.generalData);
       autoTable(doc, {
         startY: y,
-        margin: { left: margin, right: margin },
+        margin: { left: margin, right: margin, bottom: 20 },
         styles: { fontSize: 9.5, cellPadding: 2.5 },
         headStyles: { fillColor: [30, 34, 42] },
         head: [['Campo', 'Valor']],
@@ -641,14 +937,14 @@ export async function generateTechnicalDossierPDF(params: {
           ['Descripción', project.metadata.description || '-'],
         ],
       });
-      y = (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 10;
+      y = readTableFinalY(y) + 10;
     }
 
     if (sec === 'system') {
       addSectionHeader(L.systemSpecs);
       autoTable(doc, {
         startY: y,
-        margin: { left: margin, right: margin },
+        margin: { left: margin, right: margin, bottom: 20 },
         styles: { fontSize: 9.5, cellPadding: 2.5 },
         headStyles: { fillColor: [30, 34, 42] },
         body: [
@@ -662,34 +958,36 @@ export async function generateTechnicalDossierPDF(params: {
           ['Notas', project.systemSpecs.generalNotes || '-'],
         ],
       });
-      y = (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 10;
+      y = readTableFinalY(y) + 10;
     }
 
     if (sec === 'stageplot') {
-      ensureSpace(95);
+      ensureSpace(105);
       addSectionHeader(L.stagePlot);
       const rendered = stagePlotPngOverride
         ? { dataUrl: stagePlotPngOverride, width: 1000, height: 700 }
         : await renderStagePlotOffscreenPNG(project.stagePlot);
       if (rendered.dataUrl) {
         const maxImgW = pageW - margin * 2;
-        const aspect = rendered.height / Math.max(1, rendered.width);
-        const imgH = Math.min(115, maxImgW * aspect);
-        const imgW = imgH / aspect;
+        const maxAvailH = Math.min(125, bottomLimit - y);
+        const ratio = Math.min(maxImgW / Math.max(1, rendered.width), maxAvailH / Math.max(1, rendered.height));
+        const imgW = rendered.width * ratio;
+        const imgH = rendered.height * ratio;
         doc.addImage(rendered.dataUrl, 'PNG', margin + (maxImgW - imgW) / 2, y, imgW, imgH);
-        y += imgH + 8;
+        y += imgH + 10;
       }
     }
 
     if (sec === 'inputlist') {
-      ensureSpace(40);
+      ensureSpace(35);
       addSectionHeader(L.inputList);
+      const customCols = project.inputListCustomColumns || [];
       autoTable(doc, {
         startY: y,
-        margin: { left: margin, right: margin },
-        styles: { fontSize: 8, cellPadding: 2 },
+        margin: { left: margin, right: margin, bottom: 20 },
+        styles: { fontSize: customCols.length > 0 ? 7.2 : 8, cellPadding: 2 },
         headStyles: { fillColor: [20, 22, 25], textColor: [245, 158, 11] },
-        head: [['CH', 'Instrumento', 'Micrófono / Modelo', 'DI', 'Pie', 'Conexión', '48V', 'Posición', 'Monitor']],
+        head: [['CH', 'Instrumento', 'Micrófono / Modelo', 'DI', 'Pie', 'Conexión', '48V', 'Posición', 'Monitor', ...customCols]],
         body: project.inputList.map((r) => [
           r.ch,
           r.instrument,
@@ -700,35 +998,35 @@ export async function generateTechnicalDossierPDF(params: {
           r.phantom48v ? '48V' : '-',
           r.stagePosition || '-',
           r.monitor || '-',
+          ...customCols.map((c) => r.customFields?.[c] || '-'),
         ]),
       });
-      y = (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 10;
+      y = readTableFinalY(y) + 10;
     }
 
     if (sec === 'diagrams') {
-      ensureSpace(50);
+      ensureSpace(55);
       addSectionHeader(L.diagrams);
       for (const diag of project.diagrams) {
         const img = await renderDiagramOffscreenPNG(diag);
         if (img && img.dataUrl) {
           const maxImgW = pageW - margin * 2;
           const aspect = img.height / Math.max(1, img.width);
-          const imgH = Math.min(85, maxImgW * aspect);
-          const imgW = imgH / aspect;
-          if (y + imgH > pageH - 22) {
-            doc.addPage();
-            y = 24;
-          }
+          const imgH = Math.min(88, maxImgW * aspect);
+          const imgW = imgH / Math.max(0.01, aspect);
+          ensureSpace(imgH + 16);
           doc.setFontSize(10);
+          doc.setTextColor(30, 34, 42);
           doc.text(diag.name, margin, y);
           y += 4;
-          doc.addImage(img.dataUrl, 'PNG', margin, y, imgW, imgH);
+          doc.addImage(img.dataUrl, 'PNG', margin + (maxImgW - imgW) / 2, y, imgW, imgH);
           y += imgH + 6;
         }
         if (diag.edges.length > 0) {
+          ensureSpace(24);
           autoTable(doc, {
             startY: y,
-            margin: { left: margin, right: margin },
+            margin: { left: margin, right: margin, bottom: 20 },
             styles: { fontSize: 8, cellPadding: 2 },
             headStyles: { fillColor: [30, 34, 42] },
             head: [['Origen', 'Destino', 'Cable', 'Canal', 'Long.', 'Etiqueta']],
@@ -738,7 +1036,7 @@ export async function generateTechnicalDossierPDF(params: {
               return [src, dst, e.data.cableType, e.data.channel || '-', `${e.data.lengthMeters || 0} m`, e.data.label || '-'];
             }),
           });
-          y = (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 8;
+          y = readTableFinalY(y) + 8;
         }
       }
     }
@@ -752,14 +1050,35 @@ export async function generateTechnicalDossierPDF(params: {
       if (riderRows.length > 0) {
         autoTable(doc, {
           startY: y,
-          margin: { left: margin, right: margin },
+          margin: { left: margin, right: margin, bottom: 20 },
           styles: { fontSize: 9, cellPadding: 2.5 },
           headStyles: { fillColor: [30, 34, 42] },
           columnStyles: { 0: { fontStyle: 'bold', cellWidth: 55 } },
           head: [['Apartado', 'Especificación']],
           body: riderRows,
         });
-        y = (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 10;
+        y = readTableFinalY(y) + 8;
+      }
+      // Also embed attached section images proportionally
+      for (const rsec of project.technicalRider.sections) {
+        if (!rsec.imageDataUrl) continue;
+        try {
+          const props = doc.getImageProperties(rsec.imageDataUrl);
+          const maxW = pageW - margin * 2;
+          const maxH = 65;
+          const ratio = Math.min(maxW / Math.max(1, props.width), maxH / Math.max(1, props.height));
+          const dw = props.width * ratio;
+          const dh = props.height * ratio;
+          ensureSpace(dh + 14);
+          doc.setFontSize(9.5);
+          doc.setTextColor(45, 50, 58);
+          doc.text(rsec.title, margin, y);
+          y += 4;
+          doc.addImage(rsec.imageDataUrl, props.fileType || 'PNG', margin, y, dw, dh);
+          y += dh + 6;
+        } catch {
+          // ignore unreadable image
+        }
       }
     }
 
@@ -769,7 +1088,7 @@ export async function generateTechnicalDossierPDF(params: {
       const hosp = project.hospitalityRider;
       autoTable(doc, {
         startY: y,
-        margin: { left: margin, right: margin },
+        margin: { left: margin, right: margin, bottom: 20 },
         styles: { fontSize: 9, cellPadding: 2.5 },
         headStyles: { fillColor: [30, 34, 42] },
         body: [
@@ -781,17 +1100,18 @@ export async function generateTechnicalDossierPDF(params: {
           ['Alojamiento', hosp.accommodation || '-'],
         ],
       });
-      y = (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 6;
+      y = readTableFinalY(y) + 6;
       if (hosp.items.length > 0) {
+        ensureSpace(24);
         autoTable(doc, {
           startY: y,
-          margin: { left: margin, right: margin },
+          margin: { left: margin, right: margin, bottom: 20 },
           styles: { fontSize: 8.5, cellPadding: 2 },
           headStyles: { fillColor: [30, 34, 42] },
           head: [['Categoría', 'Elemento', 'Cant.', 'Unidad', 'Responsable', 'Estado']],
           body: hosp.items.map((i) => [i.category, i.item, String(i.quantity), i.unit, i.responsible || '-', i.status]),
         });
-        y = (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 10;
+        y = readTableFinalY(y) + 10;
       }
     }
 
@@ -800,7 +1120,7 @@ export async function generateTechnicalDossierPDF(params: {
       addSectionHeader(L.inventory);
       autoTable(doc, {
         startY: y,
-        margin: { left: margin, right: margin },
+        margin: { left: margin, right: margin, bottom: 20 },
         styles: { fontSize: 8.5, cellPadding: 2 },
         headStyles: { fillColor: [30, 34, 42] },
         head: [['Categoría', 'Equipo', 'Modelo', 'Necesario', 'Disponible', 'Pendiente', 'Tipo', 'Estado']],
@@ -815,7 +1135,7 @@ export async function generateTechnicalDossierPDF(params: {
           m.status,
         ]),
       });
-      y = (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 10;
+      y = readTableFinalY(y) + 10;
     }
 
     if (sec === 'observations') {
@@ -824,32 +1144,37 @@ export async function generateTechnicalDossierPDF(params: {
       doc.setFontSize(10);
       doc.setTextColor(45, 50, 58);
       const obsLines = doc.splitTextToSize(project.metadata.observations || 'Sin observaciones adicionales.', pageW - margin * 2);
-      doc.text(obsLines, margin, y);
-      y += obsLines.length * 5 + 8;
+      for (const line of obsLines) {
+        ensureSpace(7);
+        doc.text(line, margin, y);
+        y += 5;
+      }
+      y += 6;
     }
   }
 
-  // Render TOC on reserved page
-  doc.setPage(tocPageNumber);
-  doc.setTextColor(20, 22, 25);
-  doc.setFontSize(18);
-  doc.setFont('helvetica', 'bold');
-  doc.text(L.toc, margin, 30);
-  doc.setFont('helvetica', 'normal');
-  autoTable(doc, {
-    startY: 38,
-    margin: { left: margin, right: margin },
-    theme: 'striped',
-    styles: { fontSize: 10.5, cellPadding: 3 },
-    headStyles: { fillColor: [20, 22, 25], textColor: [245, 158, 11] },
-    head: [[L.toc, L.page]],
-    body: tocEntries.map((t) => [t.title, String(t.page)]),
-  });
+  // Render TOC on reserved page if enabled
+  if (tocPageNumber !== null) {
+    doc.setPage(tocPageNumber);
+    doc.setTextColor(20, 22, 25);
+    doc.setFontSize(18);
+    doc.setFont('helvetica', 'bold');
+    doc.text(L.toc, margin, 30);
+    doc.setFont('helvetica', 'normal');
+    autoTable(doc, {
+      startY: 38,
+      margin: { left: margin, right: margin },
+      theme: 'striped',
+      styles: { fontSize: 10.5, cellPadding: 3 },
+      headStyles: { fillColor: [20, 22, 25], textColor: [245, 158, 11] },
+      head: [[L.toc, L.page]],
+      body: tocEntries.map((t) => [t.title, String(t.page)]),
+    });
+  }
 
-  // Add headers and footers across all non-cover pages
   const totalPages = doc.getNumberOfPages();
   for (let p = 1; p <= totalPages; p++) {
-    if (p === 1 && sections.includes('cover')) continue;
+    if (p === 1 && hasCover) continue;
     doc.setPage(p);
     doc.setFontSize(8);
     doc.setTextColor(120, 125, 135);
