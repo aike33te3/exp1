@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Download } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall';
+import { isTauriRuntime } from '../utils/platform';
 
 interface PWAInstallButtonProps {
   label: string;
@@ -10,7 +11,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ label }) => 
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
 
-  if (isInstalled) {
+  if (isInstalled || isTauriRuntime()) {
     return null;
   }
 

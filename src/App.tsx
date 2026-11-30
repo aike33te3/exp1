@@ -57,6 +57,7 @@ import { validateProjectBundle } from './utils/calculations';
 import { downloadTextFile } from './utils/exporters';
 import {
   createEmptyHistory,
+  ProjectSaveQueue,
   pushUndoSnapshot,
   stepRedo,
   stepUndo,
@@ -120,9 +121,31 @@ export default function App() {
 
   const saveTimerRef = useRef<number | null>(null);
   const activeProjectRef = useRef<StageFlowProject | null>(null);
-  const pendingSaveRef = useRef<{ project: StageFlowProject; revisionSummary?: string } | null>(null);
   const autosaveEnabledRef = useRef<boolean>(true);
   const activeModuleRef = useRef<ModuleId>('home');
+  const saveStateRef = useRef<'saved' | 'saving' | 'dirty' | 'error'>('saved');
+
+  const saveQueueRef = useRef<ProjectSaveQueue | null>(null);
+  if (!saveQueueRef.current) {
+    saveQueueRef.current = new ProjectSaveQueue({
+      writer: async (proj, revisionSummary) => {
+        const saved = await saveProjectToDB(proj);
+        if (revisionSummary) {
+          await saveProjectRevision(saved, revisionSummary);
+        }
+        return saved;
+      },
+      onStatusChange: (status, errMsg) => {
+        saveStateRef.current = status;
+        setSaveState(status);
+        setSaveErrorMsg(errMsg);
+      },
+      onProjectPersisted: (saved, isLatestForProject) => {
+        if (!isLatestForProject) return;
+        setProjects((list) => list.map((p) => (p.id === saved.id ? saved : p)));
+      },
+    });
+  }
 
   useEffect(() => {
     activeProjectRef.current = activeProject;
@@ -146,6 +169,7 @@ export default function App() {
     setActiveProject(preferred);
     activeProjectRef.current = preferred;
     setHistory(createEmptyHistory());
+    saveStateRef.current = 'saved';
     setSaveState('saved');
     setSaveErrorMsg(null);
     setLoading(false);
@@ -172,54 +196,49 @@ export default function App() {
   };
 
   const persistSettings = async (next: AppSettings) => {
+    autosaveEnabledRef.current = next.autosaveEnabled;
     setSettings(next);
     await db.settings.put(next);
   };
 
-  const flushPendingSave = useCallback(async () => {
+  const flushPendingSave = useCallback(async (): Promise<boolean> => {
     if (saveTimerRef.current) {
       window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
-    const pending = pendingSaveRef.current;
-    if (!pending) return;
-
-    setSaveState('saving');
-    setSaveErrorMsg(null);
-    try {
-      const saved = await saveProjectToDB(pending.project);
-      if (pending.revisionSummary) {
-        await saveProjectRevision(saved, pending.revisionSummary);
-      }
-      pendingSaveRef.current = null;
-      setSaveState('saved');
-      setProjects((list) => list.map((p) => (p.id === saved.id ? saved : p)));
-    } catch (err) {
-      setSaveState('error');
-      setSaveErrorMsg(err instanceof Error ? err.message : 'Error al escribir en IndexedDB');
-    }
+    const queue = saveQueueRef.current;
+    if (!queue) return true;
+    return queue.flush();
   }, []);
 
-  // Flush pending saves when tab hides or page closes
+  // Best-effort flush on visibilitychange & pagehide; warn on beforeunload only if unsaved work remains
   useEffect(() => {
     const handleVisibility = () => {
-      if (document.visibilityState === 'hidden' && pendingSaveRef.current) {
+      if (document.visibilityState === 'hidden' && saveQueueRef.current?.hasPending()) {
+        void flushPendingSave();
+      }
+    };
+    const handlePageHide = () => {
+      if (saveQueueRef.current?.hasPending()) {
         void flushPendingSave();
       }
     };
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (pendingSaveRef.current) {
+      const queue = saveQueueRef.current;
+      if (queue?.hasPending()) {
         void flushPendingSave();
-        if (!autosaveEnabledRef.current) {
+        if (!autosaveEnabledRef.current || saveStateRef.current === 'error' || saveStateRef.current === 'saving') {
           e.preventDefault();
           e.returnValue = '';
         }
       }
     };
     document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('pagehide', handlePageHide);
     window.addEventListener('beforeunload', handleBeforeUnload);
     return () => {
       document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('pagehide', handlePageHide);
       window.removeEventListener('beforeunload', handleBeforeUnload);
     };
   }, [flushPendingSave]);
@@ -237,18 +256,23 @@ export default function App() {
 
       setActiveProject(stamped);
       setProjects((list) => list.map((p) => (p.id === stamped.id ? stamped : p)));
-      pendingSaveRef.current = { project: stamped, revisionSummary };
-      setSaveErrorMsg(null);
+
+      const shouldAutosave = autosaveEnabledRef.current || Boolean(revisionSummary);
+      saveQueueRef.current?.enqueue(stamped, revisionSummary, !shouldAutosave);
 
       if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
 
-      if (autosaveEnabledRef.current || Boolean(revisionSummary)) {
+      if (shouldAutosave) {
+        saveStateRef.current = 'saving';
         setSaveState('saving');
+        setSaveErrorMsg(null);
         saveTimerRef.current = window.setTimeout(() => {
           void flushPendingSave();
         }, 350);
       } else {
+        saveStateRef.current = 'dirty';
         setSaveState('dirty');
+        setSaveErrorMsg(null);
       }
     },
     [flushPendingSave]
@@ -259,14 +283,16 @@ export default function App() {
     if (!current) return;
     const { history: nextHistory, restored } = stepUndo(history, current);
     if (!restored) return;
+    const stamped = { ...restored, updatedAt: Date.now() };
     setHistory(nextHistory);
-    activeProjectRef.current = restored;
-    setActiveProject(restored);
-    setProjects((list) => list.map((p) => (p.id === restored.id ? restored : p)));
-    pendingSaveRef.current = { project: restored };
+    activeProjectRef.current = stamped;
+    setActiveProject(stamped);
+    setProjects((list) => list.map((p) => (p.id === stamped.id ? stamped : p)));
+    saveQueueRef.current?.enqueue(stamped, undefined, !autosaveEnabledRef.current);
     if (autosaveEnabledRef.current) {
       void flushPendingSave();
     } else {
+      saveStateRef.current = 'dirty';
       setSaveState('dirty');
     }
   }, [history, flushPendingSave]);
@@ -276,14 +302,16 @@ export default function App() {
     if (!current) return;
     const { history: nextHistory, restored } = stepRedo(history, current);
     if (!restored) return;
+    const stamped = { ...restored, updatedAt: Date.now() };
     setHistory(nextHistory);
-    activeProjectRef.current = restored;
-    setActiveProject(restored);
-    setProjects((list) => list.map((p) => (p.id === restored.id ? restored : p)));
-    pendingSaveRef.current = { project: restored };
+    activeProjectRef.current = stamped;
+    setActiveProject(stamped);
+    setProjects((list) => list.map((p) => (p.id === stamped.id ? stamped : p)));
+    saveQueueRef.current?.enqueue(stamped, undefined, !autosaveEnabledRef.current);
     if (autosaveEnabledRef.current) {
       void flushPendingSave();
     } else {
+      saveStateRef.current = 'dirty';
       setSaveState('dirty');
     }
   }, [history, flushPendingSave]);
@@ -293,10 +321,12 @@ export default function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
-        if (!pendingSaveRef.current && activeProjectRef.current) {
-          pendingSaveRef.current = { project: activeProjectRef.current };
+        if (activeProjectRef.current && !saveQueueRef.current?.hasPending(activeProjectRef.current.id)) {
+          saveQueueRef.current?.enqueue(activeProjectRef.current, undefined, false);
         }
-        void flushPendingSave();
+        void flushPendingSave().then((ok) => {
+          if (ok) showToast('Proyecto guardado localmente.');
+        });
         return;
       }
       const target = e.target as HTMLElement | null;
@@ -316,12 +346,18 @@ export default function App() {
   }, [handleUndo, handleRedo, flushPendingSave]);
 
   const handleOpenProject = async (id: string) => {
-    await flushPendingSave();
-    const target = projects.find((p) => p.id === id);
+    const ok = await flushPendingSave();
+    if (!ok) {
+      showToast('Error al guardar cambios pendientes antes de cambiar de proyecto.');
+      return;
+    }
+    const freshFromDb = await db.projects.get(id);
+    const target = freshFromDb ?? projects.find((p) => p.id === id);
     if (!target) return;
     activeProjectRef.current = target;
     setActiveProject(target);
     setHistory(createEmptyHistory());
+    saveStateRef.current = 'saved';
     setSaveState('saved');
     setSaveErrorMsg(null);
     setSelectedStageShapeIds([]);
@@ -332,15 +368,20 @@ export default function App() {
   };
 
   const handleCreateFromTemplate = async (templateId: string) => {
-    await flushPendingSave();
+    const ok = await flushPendingSave();
+    if (!ok) {
+      showToast('Error al guardar cambios pendientes antes de crear un nuevo proyecto.');
+      return;
+    }
     const tpl = PROJECT_TEMPLATES.find((t) => t.id === templateId) ?? PROJECT_TEMPLATES[0];
     const newProj = tpl.build();
-    await db.projects.put(newProj);
+    await saveProjectToDB(newProj);
     await saveProjectRevision(newProj, `Creado desde plantilla: ${tpl.name}`);
     setProjects((prev) => [newProj, ...prev]);
     activeProjectRef.current = newProj;
     setActiveProject(newProj);
     setHistory(createEmptyHistory());
+    saveStateRef.current = 'saved';
     setSaveState('saved');
     await persistSettings({ ...settings, lastActiveProjectId: newProj.id });
     setActiveModule('projects');
@@ -348,7 +389,8 @@ export default function App() {
   };
 
   const handleDuplicateProject = async (id: string) => {
-    const orig = projects.find((p) => p.id === id);
+    await flushPendingSave();
+    const orig = (await db.projects.get(id)) ?? projects.find((p) => p.id === id);
     if (!orig) return;
     const copy: StageFlowProject = {
       ...structuredClone(orig),
@@ -360,19 +402,22 @@ export default function App() {
         showName: `${orig.metadata.showName} (Copia)`,
       },
     };
-    await db.projects.put(copy);
+    await saveProjectToDB(copy);
     setProjects((prev) => [copy, ...prev]);
+    activeProjectRef.current = copy;
     setActiveProject(copy);
     showToast('Proyecto duplicado.');
   };
 
   const handleDeleteProject = async (id: string) => {
     if (projects.length <= 1) return;
+    saveQueueRef.current?.clearForProject(id);
     await db.projects.delete(id);
     await db.revisions.where('projectId').equals(id).delete();
     const remaining = projects.filter((p) => p.id !== id);
     setProjects(remaining);
     if (activeProject?.id === id && remaining[0]) {
+      activeProjectRef.current = remaining[0];
       setActiveProject(remaining[0]);
       await persistSettings({ ...settings, lastActiveProjectId: remaining[0].id });
     }
@@ -491,6 +536,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => void flushPendingSave()}
+              title="Cambios pendientes de guardar (Ctrl+S)"
               className="hidden md:flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[11px] text-amber-400 hover:bg-amber-500/20 whitespace-nowrap"
             >
               <Save className="w-3 h-3" />
@@ -881,7 +927,7 @@ export default function App() {
                   onChange={(e) => {
                     const nextAutosave = e.target.checked;
                     void persistSettings({ ...settings, autosaveEnabled: nextAutosave });
-                    if (nextAutosave && pendingSaveRef.current) {
+                    if (nextAutosave && saveQueueRef.current?.hasPending()) {
                       void flushPendingSave();
                     }
                   }}

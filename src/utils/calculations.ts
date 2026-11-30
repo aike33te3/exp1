@@ -77,8 +77,9 @@ export interface InputListValidationReport {
 }
 
 export function detectInputListIssues(rows: InputChannelRow[]): InputListValidationReport {
+  const channelRows = rows.filter((r) => r.rowType !== 'section');
   const chCounts = new Map<string, number>();
-  for (const row of rows) {
+  for (const row of channelRows) {
     const normalized = row.ch.trim().toLowerCase();
     if (normalized) {
       chCounts.set(normalized, (chCounts.get(normalized) ?? 0) + 1);
@@ -93,7 +94,7 @@ export function detectInputListIssues(rows: InputChannelRow[]): InputListValidat
   const rowWarnings: Record<string, string[]> = {};
   let incompleteCount = 0;
 
-  for (const row of rows) {
+  for (const row of channelRows) {
     const warnings: string[] = [];
     const normCh = row.ch.trim().toLowerCase();
     if (!normCh) {
@@ -380,6 +381,7 @@ export function calculateAutoMaterialNeeds(project: StageFlowProject): MaterialI
   };
 
   for (const row of project.inputList) {
+    if (row.rowType === 'section') continue;
     const micLabel = [row.micBrand, row.model].filter((s) => s.trim()).join(' ');
     if (micLabel) {
       addNeed('Microfonía', micLabel, row.micType || '', 1, 'Input List');
@@ -446,6 +448,7 @@ export function calculateAutoMaterialNeeds(project: StageFlowProject): MaterialI
 export function nextAvailableChannel(rows: InputChannelRow[]): string {
   let max = 0;
   for (const row of rows) {
+    if (row.rowType === 'section') continue;
     const parsed = parseInt(row.ch, 10);
     if (!Number.isNaN(parsed) && parsed > max) {
       max = parsed;

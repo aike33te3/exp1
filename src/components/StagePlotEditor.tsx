@@ -59,7 +59,12 @@ import type {
   StageShapeKind,
   UILanguage,
 } from '../types/stageflow';
-import { buildStagePlotSVG, downloadBlob, downloadTextFile } from '../utils/exporters';
+import {
+  buildStagePlotSVG,
+  downloadBlob,
+  downloadTextFile,
+  renderStagePlotOffscreenPNG,
+} from '../utils/exporters';
 import {
   addStageLayer,
   alignStageShapes,
@@ -551,16 +556,12 @@ export const StagePlotEditor: React.FC<StagePlotEditorProps> = ({
     e.target.value = '';
   };
 
-  const handleExportPNG = () => {
-    const stage = stageRef.current;
-    if (!stage) return;
-    const tr = transformerRef.current;
-    if (tr) tr.visible(false);
-    const uri = stage.toDataURL({ pixelRatio: 2 });
-    if (tr) tr.visible(true);
-    fetch(uri)
-      .then((res) => res.blob())
-      .then((blob) => downloadBlob(blob, 'StagePlot.png'));
+  const handleExportPNG = async () => {
+    const rendered = await renderStagePlotOffscreenPNG(stagePlot, { scale: 2 });
+    if (!rendered.dataUrl) return;
+    const res = await fetch(rendered.dataUrl);
+    const blob = await res.blob();
+    downloadBlob(blob, 'StagePlot.png');
   };
 
   const handleExportSVG = () => {
@@ -568,22 +569,24 @@ export const StagePlotEditor: React.FC<StagePlotEditorProps> = ({
     downloadTextFile(svg, 'StagePlot.svg', 'image/svg+xml');
   };
 
-  const handleExportPDF = () => {
-    const stage = stageRef.current;
-    if (!stage) return;
-    const tr = transformerRef.current;
-    if (tr) tr.visible(false);
-    const uri = stage.toDataURL({ pixelRatio: 2 });
-    if (tr) tr.visible(true);
+  const handleExportPDF = async () => {
+    const rendered = await renderStagePlotOffscreenPNG(stagePlot, { scale: 2 });
+    if (!rendered.dataUrl) return;
     const pdf = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
     const pageW = pdf.internal.pageSize.getWidth();
     const pageH = pdf.internal.pageSize.getHeight();
     pdf.setFontSize(14);
-    pdf.text('Stage Plot — StageFlow Studio', 14, 14);
-    const ratio = Math.min((pageW - 28) / viewportSize.width, (pageH - 30) / viewportSize.height);
-    const drawW = viewportSize.width * ratio;
-    const drawH = viewportSize.height * ratio;
-    pdf.addImage(uri, 'PNG', 14 + (pageW - 28 - drawW) / 2, 20, drawW, drawH);
+    pdf.text(
+      `Stage Plot (${stagePlot.stageWidthMeters}m × ${stagePlot.stageDepthMeters}m) — StageFlow Studio`,
+      14,
+      14
+    );
+    const availW = pageW - 28;
+    const availH = pageH - 28;
+    const ratio = Math.min(availW / Math.max(1, rendered.width), availH / Math.max(1, rendered.height));
+    const drawW = rendered.width * ratio;
+    const drawH = rendered.height * ratio;
+    pdf.addImage(rendered.dataUrl, 'PNG', 14 + (availW - drawW) / 2, 19, drawW, drawH);
     pdf.save('StagePlot.pdf');
   };
 

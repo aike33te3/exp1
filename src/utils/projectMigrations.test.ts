@@ -9,6 +9,7 @@ import {
 import {
   createEmptyHistory,
   MAX_UNDO_STEPS,
+  ProjectSaveQueue,
   pushUndoSnapshot,
   stepRedo,
   stepUndo,
@@ -159,18 +160,15 @@ test('validateWorkspaceBackup validates format, normalizes projects, and restore
 
 test('saveManager coalesces rapid edits, enforces MAX_UNDO_STEPS, and supports undo/redo', () => {
   let h = createEmptyHistory<string>();
-  // Rapid edits with same key within 900ms coalesce into a single undo snapshot
   h = pushUndoSnapshot(h, 'v0', 1000, 'edit-title');
   h = pushUndoSnapshot(h, 'v1', 1200, 'edit-title');
   h = pushUndoSnapshot(h, 'v2', 1500, 'edit-title');
   assert.equal(h.undoStack.length, 1);
   assert.equal(h.undoStack[0], 'v0');
 
-  // After window expires, new push creates second step
   h = pushUndoSnapshot(h, 'v3', 3000, 'edit-title');
   assert.equal(h.undoStack.length, 2);
 
-  // Undo & Redo
   const u1 = stepUndo(h, 'v4');
   assert.equal(u1.restored, 'v3');
   assert.equal(u1.history.redoStack[0], 'v4');
@@ -178,11 +176,121 @@ test('saveManager coalesces rapid edits, enforces MAX_UNDO_STEPS, and supports u
   const r1 = stepRedo(u1.history, 'v3');
   assert.equal(r1.restored, 'v4');
 
-  // Enforce MAX_UNDO_STEPS bound
   let bounded = createEmptyHistory<number>();
   for (let i = 0; i < MAX_UNDO_STEPS + 15; i++) {
     bounded = pushUndoSnapshot(bounded, i, i * 2000);
   }
   assert.equal(bounded.undoStack.length, MAX_UNDO_STEPS);
   assert.equal(bounded.undoStack[0], 15);
+});
+
+function makeMeta(showName: string) {
+  return {
+    showName,
+    artistOrBand: '',
+    organizerCompany: '',
+    soundCompany: '',
+    venue: '',
+    location: '',
+    date: '',
+    productionManager: '',
+    technicalManager: '',
+    contacts: '',
+    componentCount: 0,
+    description: '',
+    observations: '',
+  };
+}
+
+test('ProjectSaveQueue serializes writes and preserves edits made while an async save is in flight', async () => {
+  const baseProj = migrateProject({ id: 'proj-conc', metadata: makeMeta('Rev 1') });
+  const persistedOrder: string[] = [];
+  const persistedLatestFlags: boolean[] = [];
+
+  let releaseFirstWrite!: () => void;
+  let writeCount = 0;
+
+  const queue = new ProjectSaveQueue({
+    writer: async (proj) => {
+      writeCount += 1;
+      if (writeCount === 1) {
+        await new Promise<void>((resolve) => {
+          releaseFirstWrite = resolve;
+        });
+      }
+      persistedOrder.push(proj.metadata.showName);
+      return proj;
+    },
+    onProjectPersisted: (_saved, isLatest) => {
+      persistedLatestFlags.push(isLatest);
+    },
+  });
+
+  queue.enqueue({ ...baseProj, metadata: { ...baseProj.metadata, showName: 'Rev 1' } }, 'Edit 1');
+  const flushPromise1 = queue.flush();
+
+  // Wait a microtask so write #1 is actively awaiting inside writer
+  await Promise.resolve();
+
+  // User edits project again while Rev 1 is still writing
+  queue.enqueue({ ...baseProj, metadata: { ...baseProj.metadata, showName: 'Rev 2' } }, 'Edit 2');
+  assert.equal(queue.hasPending('proj-conc'), true);
+
+  // Concurrent flush call joins activeFlush without launching parallel writer
+  const flushPromise2 = queue.flush();
+  assert.equal(writeCount, 1);
+
+  releaseFirstWrite();
+  const [ok1, ok2] = await Promise.all([flushPromise1, flushPromise2]);
+
+  assert.equal(ok1, true);
+  assert.equal(ok2, true);
+  assert.deepEqual(persistedOrder, ['Rev 1', 'Rev 2']);
+  assert.deepEqual(persistedLatestFlags, [false, true]);
+  assert.equal(queue.hasPending('proj-conc'), false);
+  assert.equal(queue.getSavedRevision('proj-conc'), queue.getLatestRevision('proj-conc'));
+});
+
+test('ProjectSaveQueue flushes pending project before switching and preserves newer edits on write error', async () => {
+  const projA = migrateProject({ id: 'proj-A', metadata: makeMeta('Show A v1') });
+  const projB = migrateProject({ id: 'proj-B', metadata: makeMeta('Show B v1') });
+  const dbStore = new Map<string, string>();
+  let failNext = true;
+  let releaseFailWrite!: () => void;
+
+  const queue = new ProjectSaveQueue({
+    writer: async (proj) => {
+      if (failNext) {
+        await new Promise<void>((resolve) => {
+          releaseFailWrite = resolve;
+        });
+        failNext = false;
+        throw new Error('Simulated transient IndexedDB quota error');
+      }
+      dbStore.set(proj.id, proj.metadata.showName);
+      return proj;
+    },
+  });
+
+  // Scenario: Project A has pending edit, write fails while an even newer edit arrives
+  queue.enqueue({ ...projA, metadata: { ...projA.metadata, showName: 'Show A failed' } });
+  const errFlush = queue.flush();
+  await Promise.resolve();
+  queue.enqueue({ ...projA, metadata: { ...projA.metadata, showName: 'Show A newest' } });
+  releaseFailWrite();
+
+  const okErr = await errFlush;
+  assert.equal(okErr, false);
+  assert.equal(queue.hasPending('proj-A'), true);
+
+  // Retry flush before switching to Project B: must persist 'Show A newest', NOT the older failed snapshot
+  const retryOk = await queue.flush();
+  assert.equal(retryOk, true);
+  assert.equal(dbStore.get('proj-A'), 'Show A newest');
+
+  // Now modify Project B and flush cleanly without affecting Project A
+  queue.enqueue({ ...projB, metadata: { ...projB.metadata, showName: 'Show B updated' } });
+  assert.equal(await queue.flush(), true);
+  assert.equal(dbStore.get('proj-A'), 'Show A newest');
+  assert.equal(dbStore.get('proj-B'), 'Show B updated');
 });

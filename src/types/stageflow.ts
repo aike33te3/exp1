@@ -204,6 +204,7 @@ export interface DiagramEdgeData extends Record<string, unknown> {
   lengthMeters: number;
   color: string;
   direction: 'uni' | 'bi';
+  routeType?: 'bezier' | 'smoothstep' | 'straight';
   label: string;
   notes: string;
 }
@@ -227,6 +228,7 @@ export interface DiagramDocument {
 // --- INPUT LIST / INPUT PATCH ---
 export interface InputChannelRow {
   id: string;
+  rowType?: 'channel' | 'section';
   ch: string;
   instrument: string;
   musician: string;

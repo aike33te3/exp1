@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Background,
   BaseEdge,
@@ -6,7 +6,10 @@ import {
   Controls,
   EdgeLabelRenderer,
   getBezierPath,
+  getSmoothStepPath,
+  getStraightPath,
   Handle,
+  MarkerType,
   MiniMap,
   Position,
   ReactFlow,
@@ -17,11 +20,18 @@ import {
   type EdgeProps,
   type Node,
   type NodeProps,
+  type OnSelectionChangeParams,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import {
   AlertTriangle,
+  AlignCenterHorizontal,
+  AlignCenterVertical,
+  AlignHorizontalDistributeCenter,
+  AlignHorizontalJustifyEnd,
   AlignHorizontalJustifyStart,
+  AlignVerticalDistributeCenter,
+  AlignVerticalJustifyEnd,
   AlignVerticalJustifyStart,
   BookmarkPlus,
   Copy,
@@ -48,6 +58,13 @@ import {
   inferSignalCategory,
   type PortCompatibilityStatus,
 } from '../utils/calculations';
+import {
+  alignDiagramNodes,
+  applyDiagramEdgesDeletion,
+  applyDiagramNodesDeletion,
+  distributeDiagramNodes,
+  duplicateDiagramNodes,
+} from '../utils/diagramLogic';
 import {
   buildDiagramSVG,
   downloadBlob,
@@ -78,36 +95,41 @@ const CONNECTOR_COLORS: Record<ConnectorType, string> = {
 const EquipmentBlockNode = React.memo<NodeProps<Node<DiagramNodeData>>>(({ data, selected }) => {
   const isCircle = data.kind === 'circle';
   const ports = data.ports || [];
-  const leftPorts = ports.filter((p) => p.direction === 'in');
-  const rightPorts = ports.filter((p) => p.direction === 'out' || p.direction === 'bidir');
+  const headerH = data.description && !isCircle ? 46 : 36;
+  const rowH = 22;
+  const neededH = Math.max(data.height || 120, headerH + ports.length * rowH + 14);
 
   return (
     <div
       style={{
         width: data.width || 220,
-        minHeight: Math.max(data.height || 120, 56 + Math.max(leftPorts.length, rightPorts.length) * 26),
+        minHeight: neededH,
         backgroundColor: data.color || '#1b1e23',
         borderColor: selected ? '#f59e0b' : data.borderColor || '#3f4652',
         borderRadius: isCircle ? '9999px' : '6px',
       }}
       className={`border-2 text-neutral-100 shadow-md transition-colors ${isCircle ? 'flex flex-col items-center justify-center text-center px-4' : ''}`}
     >
-      <div className={`px-3 py-2 border-b border-white/10 ${isCircle ? 'border-b-0' : ''}`}>
-        <div className="text-xs font-semibold tracking-tight truncate">{data.label}</div>
+      <div
+        style={{ height: headerH }}
+        className={`px-3 flex flex-col justify-center border-b border-white/10 ${isCircle ? 'border-b-0 items-center' : ''}`}
+      >
+        <div className="text-xs font-semibold tracking-tight truncate leading-tight">{data.label}</div>
         {data.description && !isCircle && (
-          <div className="text-[10px] text-neutral-400 truncate">{data.description}</div>
+          <div className="text-[10px] text-neutral-400 truncate leading-tight mt-0.5">{data.description}</div>
         )}
       </div>
 
-      {/* Ports Grid */}
-      <div className={`py-1.5 space-y-1 ${isCircle ? 'w-full' : ''}`}>
+      {/* Ports Grid: fixed 22px rows matching getDiagramPortCoords */}
+      <div className={`py-0 ${isCircle ? 'w-full' : ''}`}>
         {ports.map((port) => {
           const isLeft = port.direction === 'in';
           const portColor = CONNECTOR_COLORS[port.connectorType] || '#94a3b8';
           return (
             <div
               key={port.id}
-              className={`relative flex items-center justify-between px-3 py-0.5 text-[10px] font-mono ${
+              style={{ height: rowH }}
+              className={`relative flex items-center justify-between px-3 text-[10px] font-mono ${
                 isLeft ? 'flex-row' : 'flex-row-reverse'
               }`}
             >
@@ -147,15 +169,36 @@ const SignalCableEdge = React.memo<EdgeProps<Edge<DiagramEdgeData>>>(({
   targetPosition,
   data,
   selected,
+  markerStart,
+  markerEnd,
 }) => {
-  const [edgePath, labelX, labelY] = getBezierPath({
-    sourceX,
-    sourceY,
-    sourcePosition,
-    targetX,
-    targetY,
-    targetPosition,
-  });
+  const routeType = data?.routeType ?? 'bezier';
+  const [edgePath, labelX, labelY] =
+    routeType === 'smoothstep'
+      ? getSmoothStepPath({
+          sourceX,
+          sourceY,
+          sourcePosition,
+          targetX,
+          targetY,
+          targetPosition,
+          borderRadius: 8,
+        })
+      : routeType === 'straight'
+      ? getStraightPath({
+          sourceX,
+          sourceY,
+          targetX,
+          targetY,
+        })
+      : getBezierPath({
+          sourceX,
+          sourceY,
+          sourcePosition,
+          targetX,
+          targetY,
+          targetPosition,
+        });
 
   const compatStatus = (data as DiagramEdgeData & { _compatStatus?: PortCompatibilityStatus })?._compatStatus;
   const baseColor =
@@ -179,6 +222,8 @@ const SignalCableEdge = React.memo<EdgeProps<Edge<DiagramEdgeData>>>(({
       <BaseEdge
         id={id}
         path={edgePath}
+        markerStart={markerStart}
+        markerEnd={markerEnd}
         style={{
           stroke: color,
           strokeWidth: selected ? 3 : 2.1,
@@ -193,7 +238,7 @@ const SignalCableEdge = React.memo<EdgeProps<Edge<DiagramEdgeData>>>(({
               borderColor: color,
               zIndex: 10,
             }}
-            className="nodrag nopan pointer-events-auto absolute max-w-[205px] truncate rounded border bg-[#141619]/95 px-1.5 py-0.5 text-[10px] font-mono text-neutral-200 shadow"
+            className="nodrag nopan pointer-events-auto absolute max-w-[215px] truncate rounded border bg-[#141619]/95 px-1.5 py-0.5 text-[10px] font-mono text-neutral-200 shadow"
           >
             {labelText}
           </div>
@@ -355,45 +400,95 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
     [diagrams, activeDiagramId]
   );
 
-  const compatibilityMap = useMemo(() => {
+  const diagramsRef = useRef(diagrams);
+  diagramsRef.current = diagrams;
+  const activeDiagramRef = useRef(activeDiagram);
+  activeDiagramRef.current = activeDiagram;
+
+  const [multiSelectedNodeIds, setMultiSelectedNodeIds] = useState<string[]>([]);
+  const [multiSelectedEdgeIds, setMultiSelectedEdgeIds] = useState<string[]>([]);
+
+  const computeCompatMap = useCallback((diag: DiagramDocument | undefined) => {
     const map = new Map<string, ReturnType<typeof checkPortCompatibility>>();
-    if (!activeDiagram) return map;
-    for (const edge of activeDiagram.edges) {
-      const src = activeDiagram.nodes.find((n) => n.id === edge.source);
-      const dst = activeDiagram.nodes.find((n) => n.id === edge.target);
+    if (!diag) return map;
+    for (const edge of diag.edges) {
+      const src = diag.nodes.find((n) => n.id === edge.source);
+      const dst = diag.nodes.find((n) => n.id === edge.target);
       const sp = src?.data.ports.find((p) => p.id === (edge.sourceHandle || edge.data.sourcePortId));
       const tp = dst?.data.ports.find((p) => p.id === (edge.targetHandle || edge.data.targetPortId));
       map.set(edge.id, checkPortCompatibility(sp, tp));
     }
     return map;
-  }, [activeDiagram]);
+  }, []);
 
-  const toFlowNodes = (recs: DiagramNodeRecord[]): Node<DiagramNodeData>[] =>
-    recs.map((n) => ({
-      id: n.id,
-      type: 'equipmentBlock',
-      position: n.position,
-      data: n.data,
-      selected: n.id === selectedNodeId,
-    }));
+  const compatibilityMap = useMemo(
+    () => computeCompatMap(activeDiagram),
+    [activeDiagram, computeCompatMap]
+  );
 
-  const toFlowEdges = (
-    recs: DiagramEdgeRecord[],
-    compat: Map<string, ReturnType<typeof checkPortCompatibility>>
-  ): Edge<DiagramEdgeData>[] =>
-    recs.map((e) => ({
-      id: e.id,
-      type: 'signalCable',
-      source: e.source,
-      target: e.target,
-      sourceHandle: e.sourceHandle,
-      targetHandle: e.targetHandle,
-      data: {
-        ...e.data,
-        _compatStatus: compat.get(e.id)?.status ?? 'compatible',
-      } as DiagramEdgeData,
-      selected: e.id === selectedEdgeId,
-    }));
+  const toFlowNodes = useCallback(
+    (recs: DiagramNodeRecord[], extraSelIds: string[] = []): Node<DiagramNodeData>[] => {
+      const selSet = new Set(extraSelIds);
+      if (selectedNodeId) selSet.add(selectedNodeId);
+      return recs.map((n) => ({
+        id: n.id,
+        type: 'equipmentBlock',
+        position: n.position,
+        data: n.data,
+        selected: selSet.has(n.id),
+      }));
+    },
+    [selectedNodeId]
+  );
+
+  const toFlowEdges = useCallback(
+    (
+      recs: DiagramEdgeRecord[],
+      compat: Map<string, ReturnType<typeof checkPortCompatibility>>,
+      extraSelEdgeIds: string[] = []
+    ): Edge<DiagramEdgeData>[] => {
+      const selSet = new Set(extraSelEdgeIds);
+      if (selectedEdgeId) selSet.add(selectedEdgeId);
+      return recs.map((e) => {
+        const compatStatus = compat.get(e.id)?.status ?? 'compatible';
+        const markerColor =
+          compatStatus === 'incompatible'
+            ? '#ef4444'
+            : compatStatus === 'adapter'
+            ? '#f59e0b'
+            : e.data?.color || '#14b8a6';
+        return {
+          id: e.id,
+          type: 'signalCable',
+          source: e.source,
+          target: e.target,
+          sourceHandle: e.sourceHandle,
+          targetHandle: e.targetHandle,
+          markerEnd: {
+            type: MarkerType.ArrowClosed,
+            color: markerColor,
+            width: 16,
+            height: 16,
+          },
+          markerStart:
+            e.data?.direction === 'bi'
+              ? {
+                  type: MarkerType.ArrowClosed,
+                  color: markerColor,
+                  width: 16,
+                  height: 16,
+                }
+              : undefined,
+          data: {
+            ...e.data,
+            _compatStatus: compatStatus,
+          } as DiagramEdgeData,
+          selected: selSet.has(e.id),
+        };
+      });
+    },
+    [selectedEdgeId]
+  );
 
   const [nodes, setNodes, onNodesChange] = useNodesState<Node<DiagramNodeData>>(
     toFlowNodes(activeDiagram?.nodes ?? [])
@@ -407,61 +502,116 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
 
   useEffect(() => {
     if (!activeDiagram) return;
-    setNodes(toFlowNodes(activeDiagram.nodes));
-    setEdges(toFlowEdges(activeDiagram.edges, compatibilityMap));
+    setNodes(toFlowNodes(activeDiagram.nodes, multiSelectedNodeIds));
+    setEdges(toFlowEdges(activeDiagram.edges, compatibilityMap, multiSelectedEdgeIds));
     setDiagNameEdit(activeDiagram.name);
-  }, [activeDiagram?.id, activeDiagram?.nodes, activeDiagram?.edges, selectedNodeId, selectedEdgeId, compatibilityMap]);
+  }, [
+    activeDiagram?.id,
+    activeDiagram?.nodes,
+    activeDiagram?.edges,
+    selectedNodeId,
+    selectedEdgeId,
+    compatibilityMap,
+    multiSelectedNodeIds,
+    multiSelectedEdgeIds,
+    toFlowNodes,
+    toFlowEdges,
+    setNodes,
+    setEdges,
+  ]);
 
-  const commitToParent = useCallback(
-    (nextNodes: Node<DiagramNodeData>[], nextEdges: Edge<DiagramEdgeData>[]) => {
-      if (!activeDiagram) return;
-      const updatedDiag: DiagramDocument = {
-        ...activeDiagram,
-        nodes: nextNodes.map((n) => ({
-          id: n.id,
-          position: n.position,
-          data: n.data,
-        })),
-        edges: nextEdges.map((e) => {
-          const cleanData = { ...(e.data || {}) } as DiagramEdgeData & { _compatStatus?: unknown };
-          delete cleanData._compatStatus;
-          return {
-            id: e.id,
-            source: e.source,
-            target: e.target,
-            sourceHandle: e.sourceHandle ?? undefined,
-            targetHandle: e.targetHandle ?? undefined,
-            data: {
-              sourcePortId: cleanData.sourcePortId ?? e.sourceHandle ?? '',
-              targetPortId: cleanData.targetPortId ?? e.targetHandle ?? '',
-              signalType: cleanData.signalType ?? 'audio-line',
-              cableType: cleanData.cableType ?? 'XLR',
-              channel: cleanData.channel ?? '',
-              lengthMeters: cleanData.lengthMeters ?? 5,
-              color: cleanData.color ?? '#14b8a6',
-              direction: cleanData.direction ?? 'uni',
-              label: cleanData.label ?? '',
-              notes: cleanData.notes ?? '',
-            },
-          };
-        }),
-      };
-      onChangeDiagrams(diagrams.map((d) => (d.id === updatedDiag.id ? updatedDiag : d)));
+  // Clear multi-select when switching diagrams
+  useEffect(() => {
+    setMultiSelectedNodeIds([]);
+    setMultiSelectedEdgeIds([]);
+  }, [activeDiagramId]);
+
+  const commitDiagramUpdater = useCallback(
+    (updater: (curr: DiagramDocument) => DiagramDocument) => {
+      const curr = activeDiagramRef.current;
+      if (!curr) return;
+      const updatedDiag = updater(curr);
+      activeDiagramRef.current = updatedDiag;
+      const nextDiagrams = diagramsRef.current.map((d) =>
+        d.id === updatedDiag.id ? updatedDiag : d
+      );
+      diagramsRef.current = nextDiagrams;
+
+      const nextCompat = computeCompatMap(updatedDiag);
+      setNodes(toFlowNodes(updatedDiag.nodes, multiSelectedNodeIds));
+      setEdges(toFlowEdges(updatedDiag.edges, nextCompat, multiSelectedEdgeIds));
+      onChangeDiagrams(nextDiagrams);
     },
-    [activeDiagram, diagrams, onChangeDiagrams]
+    [computeCompatMap, multiSelectedNodeIds, multiSelectedEdgeIds, onChangeDiagrams, setEdges, setNodes, toFlowEdges, toFlowNodes]
+  );
+
+  const syncPositionsFromNodes = useCallback(
+    (flowNodes: Node<DiagramNodeData>[]) => {
+      const posMap = new Map(flowNodes.map((n) => [n.id, n.position]));
+      commitDiagramUpdater((curr) => ({
+        ...curr,
+        nodes: curr.nodes.map((n) => ({
+          ...n,
+          position: posMap.get(n.id) ?? n.position,
+        })),
+      }));
+    },
+    [commitDiagramUpdater]
+  );
+
+  const handleNodesDelete = useCallback(
+    (deletedNodes: Node<DiagramNodeData>[]) => {
+      if (deletedNodes.length === 0) return;
+      const deletedIds = deletedNodes.map((n) => n.id);
+      const delSet = new Set(deletedIds);
+      commitDiagramUpdater((curr) => applyDiagramNodesDeletion(curr, deletedIds));
+      if (selectedNodeId && delSet.has(selectedNodeId)) onSelectNode(null);
+      setMultiSelectedNodeIds((prev) => prev.filter((id) => !delSet.has(id)));
+    },
+    [commitDiagramUpdater, onSelectNode, selectedNodeId]
+  );
+
+  const handleEdgesDelete = useCallback(
+    (deletedEdges: Edge<DiagramEdgeData>[]) => {
+      if (deletedEdges.length === 0) return;
+      const deletedIds = deletedEdges.map((e) => e.id);
+      const delSet = new Set(deletedIds);
+      commitDiagramUpdater((curr) => applyDiagramEdgesDeletion(curr, deletedIds));
+      if (selectedEdgeId && delSet.has(selectedEdgeId)) onSelectEdge(null);
+      setMultiSelectedEdgeIds((prev) => prev.filter((id) => !delSet.has(id)));
+    },
+    [commitDiagramUpdater, onSelectEdge, selectedEdgeId]
+  );
+
+  const handleSelectionChange = useCallback(
+    ({ nodes: selNodes, edges: selEdges }: OnSelectionChangeParams) => {
+      const nodeIds = selNodes.map((n) => n.id);
+      const edgeIds = selEdges.map((e) => e.id);
+      setMultiSelectedNodeIds(nodeIds);
+      setMultiSelectedEdgeIds(edgeIds);
+      if (nodeIds.length === 1 && edgeIds.length === 0) {
+        if (selectedNodeId !== nodeIds[0]) onSelectNode(nodeIds[0]);
+        if (selectedEdgeId !== null) onSelectEdge(null);
+      } else if (edgeIds.length === 1 && nodeIds.length === 0) {
+        if (selectedEdgeId !== edgeIds[0]) onSelectEdge(edgeIds[0]);
+        if (selectedNodeId !== null) onSelectNode(null);
+      }
+    },
+    [onSelectEdge, onSelectNode, selectedEdgeId, selectedNodeId]
   );
 
   const onConnect = useCallback(
     (connection: Connection) => {
       if (!connection.source || !connection.target) return;
-      const srcNode = nodes.find((n) => n.id === connection.source);
+      const currDiag = activeDiagramRef.current;
+      if (!currDiag) return;
+      const srcNode = currDiag.nodes.find((n) => n.id === connection.source);
       const srcPort = srcNode?.data.ports.find((p) => p.id === connection.sourceHandle);
       const cableType: ConnectorType = srcPort?.connectorType ?? 'XLR';
       const color = CONNECTOR_COLORS[cableType] ?? '#14b8a6';
 
-      const newEdge: Edge<DiagramEdgeData> = {
+      const newEdge: DiagramEdgeRecord = {
         id: createUid('edge'),
-        type: 'signalCable',
         source: connection.source,
         target: connection.target,
         sourceHandle: connection.sourceHandle ?? undefined,
@@ -475,18 +625,22 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
           lengthMeters: 10,
           color,
           direction: srcPort?.direction === 'bidir' ? 'bi' : 'uni',
+          routeType: 'bezier',
           label: srcPort?.name || '',
           notes: '',
         },
       };
 
-      const nextEdges = [...edges, newEdge];
-      setEdges(nextEdges);
-      commitToParent(nodes, nextEdges);
+      commitDiagramUpdater((curr) => ({
+        ...curr,
+        edges: [...curr.edges, newEdge],
+      }));
       onSelectEdge(newEdge.id);
       onSelectNode(null);
+      setMultiSelectedNodeIds([]);
+      setMultiSelectedEdgeIds([newEdge.id]);
     },
-    [nodes, edges, setEdges, commitToParent, onSelectEdge, onSelectNode]
+    [commitDiagramUpdater, onSelectEdge, onSelectNode]
   );
 
   const handleAddNodePreset = (preset: {
@@ -496,10 +650,10 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
     border: string;
     ports: Omit<PortDef, 'id'>[];
   }) => {
-    const offset = (nodes.length % 5) * 40;
-    const newNode: Node<DiagramNodeData> = {
+    const currDiag = activeDiagramRef.current;
+    const offset = ((currDiag?.nodes.length ?? 0) % 5) * 40;
+    const newNode: DiagramNodeRecord = {
       id: createUid('dnode'),
-      type: 'equipmentBlock',
       position: { x: 120 + offset, y: 100 + offset },
       data: {
         label: preset.label,
@@ -512,37 +666,46 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
         ports: preset.ports.map((p) => ({ ...p, id: createUid('port') })),
       },
     };
-    const nextNodes = [...nodes, newNode];
-    setNodes(nextNodes);
-    commitToParent(nextNodes, edges);
+    commitDiagramUpdater((curr) => ({
+      ...curr,
+      nodes: [...curr.nodes, newNode],
+    }));
     onSelectNode(newNode.id);
     onSelectEdge(null);
+    setMultiSelectedNodeIds([newNode.id]);
+    setMultiSelectedEdgeIds([]);
   };
 
+  const effectiveSelectedNodeIds = useMemo(() => {
+    if (multiSelectedNodeIds.length > 0) return multiSelectedNodeIds;
+    return selectedNodeId ? [selectedNodeId] : [];
+  }, [multiSelectedNodeIds, selectedNodeId]);
+
+  const effectiveSelectedEdgeIds = useMemo(() => {
+    if (multiSelectedEdgeIds.length > 0) return multiSelectedEdgeIds;
+    return selectedEdgeId ? [selectedEdgeId] : [];
+  }, [multiSelectedEdgeIds, selectedEdgeId]);
+
   const handleDuplicateSelectedNode = () => {
-    if (!selectedNodeId) return;
-    const orig = nodes.find((n) => n.id === selectedNodeId);
-    if (!orig) return;
-    const clonedPorts = orig.data.ports.map((p) => ({
-      ...p,
-      id: createUid('port'),
-      customProperties: p.customProperties ? { ...p.customProperties } : undefined,
-    }));
-    const newNode: Node<DiagramNodeData> = {
-      id: createUid('dnode'),
-      type: 'equipmentBlock',
-      position: { x: orig.position.x + 45, y: orig.position.y + 45 },
-      data: {
-        ...orig.data,
-        label: `${orig.data.label} (Copia)`,
-        ports: clonedPorts,
-      },
-    };
-    const nextNodes = [...nodes, newNode];
-    setNodes(nextNodes);
-    commitToParent(nextNodes, edges);
-    onSelectNode(newNode.id);
-    onSelectEdge(null);
+    if (effectiveSelectedNodeIds.length === 0) return;
+    let firstCreated: string | null = null;
+    let createdIdsList: string[] = [];
+    commitDiagramUpdater((curr) => {
+      const { nextNodes, createdIds } = duplicateDiagramNodes(
+        curr.nodes,
+        effectiveSelectedNodeIds,
+        createUid
+      );
+      createdIdsList = createdIds;
+      firstCreated = createdIds[0] ?? null;
+      return { ...curr, nodes: nextNodes };
+    });
+    if (firstCreated) {
+      onSelectNode(firstCreated);
+      onSelectEdge(null);
+      setMultiSelectedNodeIds(createdIdsList);
+      setMultiSelectedEdgeIds([]);
+    }
   };
 
   const handleCreateBlankDiagram = () => {
@@ -622,37 +785,35 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
   };
 
   const handleDeleteSelected = () => {
-    if (selectedEdgeId) {
-      const nextEdges = edges.filter((e) => e.id !== selectedEdgeId);
-      setEdges(nextEdges);
-      commitToParent(nodes, nextEdges);
-      onSelectEdge(null);
-      return;
-    }
-    if (selectedNodeId) {
-      const nextNodes = nodes.filter((n) => n.id !== selectedNodeId);
-      const nextEdges = edges.filter((e) => e.source !== selectedNodeId && e.target !== selectedNodeId);
-      setNodes(nextNodes);
-      setEdges(nextEdges);
-      commitToParent(nextNodes, nextEdges);
-      onSelectNode(null);
-    }
+    if (effectiveSelectedEdgeIds.length === 0 && effectiveSelectedNodeIds.length === 0) return;
+    commitDiagramUpdater((curr) => {
+      let next = curr;
+      if (effectiveSelectedNodeIds.length > 0) {
+        next = applyDiagramNodesDeletion(next, effectiveSelectedNodeIds);
+      }
+      if (effectiveSelectedEdgeIds.length > 0) {
+        next = applyDiagramEdgesDeletion(next, effectiveSelectedEdgeIds);
+      }
+      return next;
+    });
+    onSelectNode(null);
+    onSelectEdge(null);
+    setMultiSelectedNodeIds([]);
+    setMultiSelectedEdgeIds([]);
   };
 
-  const handleAlignTop = () => {
-    if (nodes.length < 2) return;
-    const minY = Math.min(...nodes.map((n) => n.position.y));
-    const nextNodes = nodes.map((n) => ({ ...n, position: { ...n.position, y: minY } }));
-    setNodes(nextNodes);
-    commitToParent(nextNodes, edges);
+  const handleAlign = (mode: 'left' | 'centerH' | 'right' | 'top' | 'middleV' | 'bottom') => {
+    commitDiagramUpdater((curr) => ({
+      ...curr,
+      nodes: alignDiagramNodes(curr.nodes, effectiveSelectedNodeIds, mode),
+    }));
   };
 
-  const handleAlignLeft = () => {
-    if (nodes.length < 2) return;
-    const minX = Math.min(...nodes.map((n) => n.position.x));
-    const nextNodes = nodes.map((n) => ({ ...n, position: { ...n.position, x: minX } }));
-    setNodes(nextNodes);
-    commitToParent(nextNodes, edges);
+  const handleDistribute = (axis: 'horizontal' | 'vertical') => {
+    commitDiagramUpdater((curr) => ({
+      ...curr,
+      nodes: distributeDiagramNodes(curr.nodes, effectiveSelectedNodeIds, axis),
+    }));
   };
 
   const compatibilityIssues = useMemo(() => {
@@ -750,44 +911,77 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
           )}
         </div>
 
-        <div className="flex items-center gap-1.5 text-xs">
-          <button type="button" onClick={handleAlignTop} title="Alinear arriba" className="p-1.5 rounded hover:bg-neutral-200 dark:hover:bg-neutral-800">
-            <AlignVerticalJustifyStart className="w-3.5 h-3.5" />
-          </button>
-          <button type="button" onClick={handleAlignLeft} title="Alinear a la izquierda" className="p-1.5 rounded hover:bg-neutral-200 dark:hover:bg-neutral-800">
-            <AlignHorizontalJustifyStart className="w-3.5 h-3.5" />
-          </button>
-          {selectedNodeId && (
+        <div className="flex flex-wrap items-center gap-1 text-xs">
+          <div className="flex items-center gap-0.5 border-r border-neutral-200 dark:border-neutral-700 pr-1.5">
+            <button type="button" onClick={() => handleAlign('left')} title="Alinear izquierda" className="p-1.5 rounded hover:bg-neutral-200 dark:hover:bg-neutral-800">
+              <AlignHorizontalJustifyStart className="w-3.5 h-3.5" />
+            </button>
+            <button type="button" onClick={() => handleAlign('centerH')} title="Centrar horizontalmente" className="p-1.5 rounded hover:bg-neutral-200 dark:hover:bg-neutral-800">
+              <AlignCenterHorizontal className="w-3.5 h-3.5" />
+            </button>
+            <button type="button" onClick={() => handleAlign('right')} title="Alinear derecha" className="p-1.5 rounded hover:bg-neutral-200 dark:hover:bg-neutral-800">
+              <AlignHorizontalJustifyEnd className="w-3.5 h-3.5" />
+            </button>
+            <button type="button" onClick={() => handleAlign('top')} title="Alinear arriba" className="p-1.5 rounded hover:bg-neutral-200 dark:hover:bg-neutral-800">
+              <AlignVerticalJustifyStart className="w-3.5 h-3.5" />
+            </button>
+            <button type="button" onClick={() => handleAlign('middleV')} title="Centrar verticalmente" className="p-1.5 rounded hover:bg-neutral-200 dark:hover:bg-neutral-800">
+              <AlignCenterVertical className="w-3.5 h-3.5" />
+            </button>
+            <button type="button" onClick={() => handleAlign('bottom')} title="Alinear abajo" className="p-1.5 rounded hover:bg-neutral-200 dark:hover:bg-neutral-800">
+              <AlignVerticalJustifyEnd className="w-3.5 h-3.5" />
+            </button>
+            {(effectiveSelectedNodeIds.length >= 3 || (effectiveSelectedNodeIds.length === 0 && nodes.length >= 3)) && (
+              <>
+                <button type="button" onClick={() => handleDistribute('horizontal')} title="Distribuir horizontalmente" className="p-1.5 rounded text-teal-400 hover:bg-teal-500/15">
+                  <AlignHorizontalDistributeCenter className="w-3.5 h-3.5" />
+                </button>
+                <button type="button" onClick={() => handleDistribute('vertical')} title="Distribuir verticalmente" className="p-1.5 rounded text-teal-400 hover:bg-teal-500/15">
+                  <AlignVerticalDistributeCenter className="w-3.5 h-3.5" />
+                </button>
+              </>
+            )}
+          </div>
+          {effectiveSelectedNodeIds.length > 0 && (
             <>
               <button
                 type="button"
                 onClick={handleDuplicateSelectedNode}
-                title="Duplicar bloque"
+                title="Duplicar selección"
+                aria-label="Duplicar bloque"
                 className="p-1.5 rounded hover:bg-neutral-200 dark:hover:bg-neutral-800"
               >
                 <Copy className="w-3.5 h-3.5" />
               </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const node = activeDiagram?.nodes.find((n) => n.id === selectedNodeId);
-                  if (!node) return;
-                  onSaveBlockToLibrary({
-                    category: 'Bloques personalizados',
-                    name: node.data.label,
-                    color: node.data.borderColor,
-                    ports: node.data.ports,
-                  });
-                }}
-                title="Guardar bloque en biblioteca"
-                className="p-1.5 rounded text-teal-400 hover:bg-teal-500/15"
-              >
-                <BookmarkPlus className="w-3.5 h-3.5" />
-              </button>
+              {effectiveSelectedNodeIds.length === 1 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const node = activeDiagram?.nodes.find((n) => n.id === effectiveSelectedNodeIds[0]);
+                    if (!node) return;
+                    onSaveBlockToLibrary({
+                      category: 'Bloques personalizados',
+                      name: node.data.label,
+                      color: node.data.borderColor,
+                      ports: node.data.ports,
+                    });
+                  }}
+                  title="Guardar bloque en biblioteca"
+                  className="p-1.5 rounded text-teal-400 hover:bg-teal-500/15"
+                >
+                  <BookmarkPlus className="w-3.5 h-3.5" />
+                </button>
+              )}
             </>
           )}
-          {(selectedNodeId || selectedEdgeId) && (
-            <button type="button" onClick={handleDeleteSelected} title="Eliminar seleccionado" className="p-1.5 rounded text-red-400 hover:bg-red-500/15">
+          {(effectiveSelectedNodeIds.length > 0 || effectiveSelectedEdgeIds.length > 0) && (
+            <button
+              type="button"
+              onClick={handleDeleteSelected}
+              title="Eliminar seleccionado"
+              aria-label="Eliminar seleccionado"
+              className="p-1.5 rounded text-red-400 hover:bg-red-500/15"
+            >
               <Trash2 className="w-3.5 h-3.5" />
             </button>
           )}
@@ -888,12 +1082,19 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
                 <span>Validación de compatibilidad ({compatibilityIssues.length} avisos/errores)</span>
               </div>
               {compatibilityIssues.slice(0, 3).map((iss) => (
-                <div
+                <button
                   key={iss.edgeId}
-                  className={`text-[11px] ${iss.status === 'incompatible' ? 'text-red-400' : 'text-amber-300'}`}
+                  type="button"
+                  onClick={() => {
+                    onSelectEdge(iss.edgeId);
+                    onSelectNode(null);
+                  }}
+                  className={`block w-full text-left text-[11px] hover:underline ${
+                    iss.status === 'incompatible' ? 'text-red-400' : 'text-amber-300'
+                  }`}
                 >
                   · [{iss.status === 'incompatible' ? 'Incompatible' : 'Requiere adaptador'}] {iss.message}
-                </div>
+                </button>
               ))}
             </div>
           )}
@@ -904,9 +1105,16 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
             nodeTypes={NODE_TYPES}
             edgeTypes={EDGE_TYPES}
             connectionMode={ConnectionMode.Loose}
+            deleteKeyCode={['Delete', 'Backspace']}
+            multiSelectionKeyCode={['Shift', 'Control', 'Meta']}
             onNodesChange={onNodesChange}
             onEdgesChange={onEdgesChange}
-            onNodeDragStop={(_, __, allNodes) => commitToParent(allNodes as Node<DiagramNodeData>[], edges)}
+            onNodesDelete={handleNodesDelete}
+            onEdgesDelete={handleEdgesDelete}
+            onSelectionChange={handleSelectionChange}
+            onNodeDragStop={(_, __, allNodes) =>
+              syncPositionsFromNodes(allNodes as Node<DiagramNodeData>[])
+            }
             onConnect={onConnect}
             onNodeClick={(_, node) => {
               onSelectNode(node.id);
@@ -919,6 +1127,8 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
             onPaneClick={() => {
               onSelectNode(null);
               onSelectEdge(null);
+              setMultiSelectedNodeIds([]);
+              setMultiSelectedEdgeIds([]);
             }}
             fitView
           >

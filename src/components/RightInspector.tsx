@@ -969,15 +969,32 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               />
             </label>
           </div>
-          <label className="block space-y-1">
-            <span className="text-neutral-500">Color</span>
-            <input
-              type="color"
-              value={edge.data.color}
-              onChange={(e) => updateEdge({ color: e.target.value })}
-              className="w-full h-7 rounded border border-neutral-700 bg-transparent"
-            />
-          </label>
+          <div className="grid grid-cols-2 gap-2">
+            <label className="block space-y-1">
+              <span className="text-neutral-500">Ruta del cable</span>
+              <select
+                aria-label="Ruta del cable"
+                value={edge.data.routeType || 'bezier'}
+                onChange={(e) =>
+                  updateEdge({ routeType: e.target.value as 'bezier' | 'smoothstep' | 'straight' })
+                }
+                className="w-full rounded border border-neutral-700 bg-[#141619] px-2 py-1"
+              >
+                <option value="bezier">Curva Bézier</option>
+                <option value="smoothstep">Escalonado (Ortogonal)</option>
+                <option value="straight">Línea recta</option>
+              </select>
+            </label>
+            <label className="block space-y-1">
+              <span className="text-neutral-500">Color</span>
+              <input
+                type="color"
+                value={edge.data.color}
+                onChange={(e) => updateEdge({ color: e.target.value })}
+                className="w-full h-7 rounded border border-neutral-700 bg-transparent"
+              />
+            </label>
+          </div>
           <label className="block space-y-1">
             <span className="text-neutral-500">Observaciones</span>
             <textarea

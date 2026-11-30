@@ -1,11 +1,41 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { DiagramDocument, InputChannelRow, StagePlotData } from '../types/stageflow';
-import { buildDiagramSVG, buildStagePlotSVG, getDiagramPortCoords } from './exporters';
-import { parseSpreadsheetJsonToInputRows, parseTSVToInputRows, rowsToTSV } from './inputListLogic';
+import { detectInputListIssues } from './calculations';
+import {
+  buildDiagramSVG,
+  buildStagePlotSVG,
+  computeStageExportLayout,
+  getDiagramPortCoords,
+} from './exporters';
+import {
+  applyCellRangeBatchUpdate,
+  applyRectangularCellPaste,
+  extractCellRangeTSV,
+  parseSpreadsheetJsonToInputRows,
+  parseTSVToInputRows,
+  rowsToTSV,
+} from './inputListLogic';
 
-test('rowsToTSV and parseTSVToInputRows preserve standard and customFields columns round-trip', () => {
+test('rowsToTSV and parseTSVToInputRows preserve standard, section, and customFields columns round-trip', () => {
   const sampleRows: InputChannelRow[] = [
+    {
+      id: 'sec1',
+      rowType: 'section',
+      ch: '',
+      instrument: 'BATERÍA',
+      musician: '',
+      micBrand: '',
+      model: '',
+      micType: '',
+      di: '',
+      stand: '',
+      connection: '',
+      phantom48v: false,
+      stagePosition: '',
+      monitor: '',
+      notes: '',
+    },
     {
       id: 'r1',
       ch: '1',
@@ -26,15 +56,18 @@ test('rowsToTSV and parseTSVToInputRows preserve standard and customFields colum
   ];
   const tsv = rowsToTSV(sampleRows, ['Rack', 'Subsnake'], true);
   assert.ok(tsv.includes('Rack\tSubsnake'));
+  assert.ok(tsv.includes('---\tBATERÍA'));
   assert.ok(tsv.includes('R1\tA-01'));
 
   let uidSeq = 1;
   const parsed = parseTSVToInputRows(tsv, 1, [], () => `id-${uidSeq++}`);
-  assert.equal(parsed.rows.length, 1);
+  assert.equal(parsed.rows.length, 2);
+  assert.equal(parsed.rows[0].rowType, 'section');
+  assert.equal(parsed.rows[0].instrument, 'BATERÍA');
   assert.deepEqual(parsed.detectedCustomCols, ['Rack', 'Subsnake']);
-  assert.equal(parsed.rows[0].phantom48v, true);
-  assert.equal(parsed.rows[0].customFields?.Rack, 'R1');
-  assert.equal(parsed.rows[0].customFields?.Subsnake, 'A-01');
+  assert.equal(parsed.rows[1].phantom48v, true);
+  assert.equal(parsed.rows[1].customFields?.Rack, 'R1');
+  assert.equal(parsed.rows[1].customFields?.Subsnake, 'A-01');
 });
 
 test('parseSpreadsheetJsonToInputRows detects and preserves unknown spreadsheet columns', () => {
@@ -56,7 +89,128 @@ test('parseSpreadsheetJsonToInputRows detects and preserves unknown spreadsheet 
   assert.equal(res.rows[0].customFields?.Splitter, 'B-12');
 });
 
-test('buildStagePlotSVG renders polygons, arrowheads, hidden layers, and routed connection badges', () => {
+test('rectangular range extract, batch edit, paste, and section validation work cleanly', () => {
+  const rows: InputChannelRow[] = [
+    {
+      id: 'sec',
+      rowType: 'section',
+      ch: '',
+      instrument: 'CUERDAS',
+      musician: '',
+      micBrand: '',
+      model: '',
+      micType: '',
+      di: '',
+      stand: '',
+      connection: '',
+      phantom48v: false,
+      stagePosition: '',
+      monitor: '',
+      notes: '',
+    },
+    {
+      id: 'c1',
+      ch: '1',
+      instrument: 'Guitarra',
+      musician: 'Ana',
+      micBrand: 'Shure',
+      model: 'SM57',
+      micType: 'Dinámico',
+      di: 'No',
+      stand: 'Corto',
+      connection: 'SB-01',
+      phantom48v: false,
+      stagePosition: 'Izq',
+      monitor: 'M1',
+      notes: '',
+      customFields: { Zona: 'Z1' },
+    },
+    {
+      id: 'c2',
+      ch: '2',
+      instrument: 'Bajo',
+      musician: 'Luis',
+      micBrand: 'BSS',
+      model: 'AR133',
+      micType: 'DI',
+      di: 'Activa',
+      stand: 'No',
+      connection: 'SB-02',
+      phantom48v: true,
+      stagePosition: 'Centro',
+      monitor: 'M2',
+      notes: '',
+      customFields: { Zona: 'Z2' },
+    },
+  ];
+
+  // Validation ignores section divider row
+  const report = detectInputListIssues(rows);
+  assert.equal(report.incompleteCount, 0);
+  assert.equal(report.rowWarnings['sec'], undefined);
+
+  // Extract 2x2 rectangle (rows 1..2, cols 9..10 => stagePosition & monitor)
+  const rect = extractCellRangeTSV(rows, ['Zona'], { r1: 1, c1: 9, r2: 2, c2: 10 });
+  assert.equal(rect, 'Izq\tM1\nCentro\tM2');
+
+  // Batch edit Zona custom column across rows 1..2
+  const batched = applyCellRangeBatchUpdate(
+    rows,
+    rows.map((r) => r.id),
+    { r1: 1, c1: 12, r2: 2, c2: 12 },
+    ['Zona'],
+    'ESCENARIO A'
+  );
+  assert.equal(batched[1].customFields?.Zona, 'ESCENARIO A');
+  assert.equal(batched[2].customFields?.Zona, 'ESCENARIO A');
+
+  // Paste rectangular Excel block starting at row 1, col 9
+  const pasted = applyRectangularCellPaste(
+    rows,
+    rows.map((r) => r.id),
+    1,
+    9,
+    'Dcha\tIEM 1\nFondo\tIEM 2',
+    ['Zona']
+  );
+  assert.equal(pasted.updatedCells, 4);
+  assert.equal(pasted.nextRows[1].stagePosition, 'Dcha');
+  assert.equal(pasted.nextRows[1].monitor, 'IEM 1');
+  assert.equal(pasted.nextRows[2].stagePosition, 'Fondo');
+  assert.equal(pasted.nextRows[2].monitor, 'IEM 2');
+});
+
+test('computeStageExportLayout produces full-stage dimensions and clamps large stages within maxCanvasPx', () => {
+  const regularPlot: StagePlotData = {
+    stageWidthMeters: 12,
+    stageDepthMeters: 8,
+    gridStepMeters: 0.5,
+    snapToGrid: true,
+    showGrid: true,
+    showRuler: true,
+    audienceSide: 'bottom',
+    stageOrientationLabel: 'PÚBLICO',
+    layers: [{ id: 'l1', name: 'Base', visible: true, locked: false }],
+    shapes: [],
+    connections: [],
+  };
+  const layout = computeStageExportLayout(regularPlot, { scale: 2 });
+  assert.ok(layout.stageW > 1800);
+  assert.ok(Math.abs(layout.stageW / layout.stageD - 1.5) < 0.01);
+
+  const hugeStage: StagePlotData = {
+    ...regularPlot,
+    stageWidthMeters: 40,
+    stageDepthMeters: 30,
+  };
+  const clamped = computeStageExportLayout(hugeStage, { scale: 2, maxCanvasPx: 4096 });
+  assert.ok(clamped.totalW <= 4096);
+  assert.ok(clamped.totalH <= 4096);
+  // Preserves 40:30 aspect ratio cleanly
+  assert.ok(Math.abs(clamped.stageW / clamped.stageD - 40 / 30) < 0.01);
+});
+
+test('buildStagePlotSVG renders polygons, rulers, bidirectional arrowheads, hidden layers, and badges', () => {
   const plot: StagePlotData = {
     stageWidthMeters: 10,
     stageDepthMeters: 8,
@@ -141,6 +295,7 @@ test('buildStagePlotSVG renders polygons, arrowheads, hidden layers, and routed 
         color: '#14b8a6',
         dashed: false,
         isArrow: true,
+        direction: 'bi',
       },
     ],
   };
@@ -149,11 +304,13 @@ test('buildStagePlotSVG renders polygons, arrowheads, hidden layers, and routed 
   assert.ok(svg.includes('<polygon points='));
   assert.ok(svg.includes('<ellipse '));
   assert.ok(svg.includes('marker-end="url(#arrow-'));
+  assert.ok(svg.includes('marker-start="url(#arrow-start-'));
+  assert.ok(svg.includes('>0m</text>'));
   assert.ok(svg.includes('Send · CH 5 · 8m'));
   assert.equal(svg.includes('Oculto'), false);
 });
 
-test('buildDiagramSVG aligns edge endpoints precisely to port handle coordinates', () => {
+test('buildDiagramSVG aligns ports, supports smoothstep/straight routes, and highlights incompatible edges', () => {
   const diagram: DiagramDocument = {
     id: 'd1',
     name: 'Test Signal Flow',
@@ -169,7 +326,10 @@ test('buildDiagramSVG aligns edge endpoints precisely to port handle coordinates
           borderColor: '#f59e0b',
           width: 200,
           height: 120,
-          ports: [{ id: 'pOut', name: 'Main L', direction: 'out', connectorType: 'XLR', signalType: 'audio-line' }],
+          ports: [
+            { id: 'pOut', name: 'Main L', direction: 'out', connectorType: 'XLR', signalType: 'audio-line' },
+            { id: 'pPwr', name: 'AC', direction: 'out', connectorType: 'Alimentación eléctrica', signalType: 'power' },
+          ],
         },
       },
       {
@@ -203,19 +363,41 @@ test('buildDiagramSVG aligns edge endpoints precisely to port handle coordinates
           lengthMeters: 5,
           color: '#14b8a6',
           direction: 'uni',
+          routeType: 'smoothstep',
           label: 'Master L',
+          notes: '',
+        },
+      },
+      {
+        id: 'eBad',
+        source: 'n1',
+        target: 'n2',
+        sourceHandle: 'pPwr',
+        targetHandle: 'pIn',
+        data: {
+          sourcePortId: 'pPwr',
+          targetPortId: 'pIn',
+          signalType: 'power',
+          cableType: 'Alimentación eléctrica',
+          channel: '',
+          lengthMeters: 2,
+          color: '#14b8a6',
+          direction: 'uni',
+          routeType: 'straight',
+          label: 'Bad',
           notes: '',
         },
       },
     ],
   };
 
-  // Compute bounds offset matching buildDiagramSVG: minX=100, pad=48 -> ox = -52
   const p1 = getDiagramPortCoords(diagram.nodes[0], 'pOut', -52, -52, 'right');
   const p2 = getDiagramPortCoords(diagram.nodes[1], 'pIn', -52, -52, 'left');
+  const mx = (p1.x + p2.x) / 2;
   const svg = buildDiagramSVG(diagram);
 
-  assert.ok(svg.includes(`d="M${p1.x},${p1.y} C`));
-  assert.ok(svg.includes(`${p2.x},${p2.y}"`));
+  assert.ok(svg.includes(`d="M${p1.x},${p1.y} L${mx},${p1.y} L${mx},${p2.y} L${p2.x},${p2.y}"`));
   assert.ok(svg.includes('Master L · XLR · CH L'));
+  assert.ok(svg.includes('#ef4444'));
+  assert.ok(svg.includes('INCOMPATIBLE'));
 });

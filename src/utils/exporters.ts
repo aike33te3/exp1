@@ -13,7 +13,12 @@ import type {
   StagePlotData,
   StageShape,
 } from '../types/stageflow';
-import { calculateBudgetTotals, calculateMaterialPending, formatEuroES } from './calculations';
+import {
+  calculateBudgetTotals,
+  calculateMaterialPending,
+  checkPortCompatibility,
+  formatEuroES,
+} from './calculations';
 import { parseSpreadsheetJsonToInputRows } from './inputListLogic';
 import { computeRoutedStageConnection } from './stagePlotLogic';
 
@@ -75,37 +80,85 @@ function orderShapesByLayers(stagePlot: StagePlotData): StageShape[] {
     .sort((a, b) => (layerOrder.get(a.layerId) ?? 999) - (layerOrder.get(b.layerId) ?? 999));
 }
 
+export interface StageExportLayout {
+  pxPerM: number;
+  pad: number;
+  stageW: number;
+  stageD: number;
+  totalW: number;
+  totalH: number;
+  scaleFactor: number;
+}
+
+export function computeStageExportLayout(
+  stagePlot: StagePlotData,
+  options?: { scale?: number; maxCanvasPx?: number }
+): StageExportLayout {
+  const widthM = Math.max(2, Number(stagePlot.stageWidthMeters) || 8);
+  const depthM = Math.max(2, Number(stagePlot.stageDepthMeters) || 6);
+  const requestedScale = Math.max(0.5, options?.scale ?? 1.2);
+  const maxCanvasPx = Math.max(1024, options?.maxCanvasPx ?? 4096);
+  const basePad = 52;
+  const bottomAudiencePad = 36;
+  const padScale = Math.min(1.3, Math.max(0.75, requestedScale));
+  const pad = Math.round(basePad * padScale);
+  const bottomPad = Math.round(bottomAudiencePad * padScale);
+  const maxStagePxW = maxCanvasPx - pad * 2;
+  const maxStagePxH = maxCanvasPx - pad * 2 - bottomPad;
+
+  const desiredPxPerM = 95 * requestedScale;
+  const clampedPxPerM = Math.min(desiredPxPerM, maxStagePxW / widthM, maxStagePxH / depthM);
+  const pxPerM = Math.max(8, clampedPxPerM);
+  const scaleFactor = Math.max(0.5, pxPerM / 95);
+  const stageW = widthM * pxPerM;
+  const stageD = depthM * pxPerM;
+  const totalW = Math.min(maxCanvasPx, Math.round(stageW + pad * 2));
+  const totalH = Math.min(maxCanvasPx, Math.round(stageD + pad * 2 + bottomPad));
+
+  return { pxPerM, pad, stageW, stageD, totalW, totalH, scaleFactor };
+}
+
 export function buildStagePlotSVG(stagePlot: StagePlotData): string {
   const pxPerM = 90;
   const pad = 48;
-  const stageW = Math.max(2, stagePlot.stageWidthMeters) * pxPerM;
-  const stageD = Math.max(2, stagePlot.stageDepthMeters) * pxPerM;
+  const widthM = Math.max(2, stagePlot.stageWidthMeters);
+  const depthM = Math.max(2, stagePlot.stageDepthMeters);
+  const stageW = widthM * pxPerM;
+  const stageD = depthM * pxPerM;
   const totalW = stageW + pad * 2;
-  const totalH = stageD + pad * 2 + 32;
+  const totalH = stageD + pad * 2 + 34;
 
   const lines: string[] = [];
   lines.push(`<svg xmlns="http://www.w3.org/2000/svg" width="${totalW}" height="${totalH}" viewBox="0 0 ${totalW} ${totalH}">`);
   lines.push('<defs>');
-  // Pre-build markers per unique arrow color
-  const markerIds = new Map<string, string>();
-  const ensureMarker = (color: string) => {
+  const markerEndIds = new Map<string, string>();
+  const markerStartIds = new Map<string, string>();
+  const ensureMarkers = (color: string) => {
     const clean = color || '#14b8a6';
-    if (!markerIds.has(clean)) {
-      const id = `arrow-${markerIds.size + 1}`;
-      markerIds.set(clean, id);
+    if (!markerEndIds.has(clean)) {
+      const idx = markerEndIds.size + 1;
+      const endId = `arrow-${idx}`;
+      const startId = `arrow-start-${idx}`;
+      markerEndIds.set(clean, endId);
+      markerStartIds.set(clean, startId);
       lines.push(
-        `<marker id="${id}" markerWidth="9" markerHeight="9" refX="7" refY="3.5" orient="auto" markerUnits="strokeWidth">` +
+        `<marker id="${endId}" markerWidth="9" markerHeight="9" refX="7" refY="3.5" orient="auto" markerUnits="strokeWidth">` +
           `<path d="M0,0 L0,7 L8,3.5 z" fill="${escapeXml(clean)}"/>` +
         `</marker>`
       );
+      lines.push(
+        `<marker id="${startId}" markerWidth="9" markerHeight="9" refX="1" refY="3.5" orient="auto" markerUnits="strokeWidth">` +
+          `<path d="M8,0 L8,7 L0,3.5 z" fill="${escapeXml(clean)}"/>` +
+        `</marker>`
+      );
     }
-    return markerIds.get(clean)!;
+    return { endId: markerEndIds.get(clean)!, startId: markerStartIds.get(clean)! };
   };
   for (const s of stagePlot.shapes) {
-    if (s.kind === 'arrow') ensureMarker(s.stroke);
+    if (s.kind === 'arrow') ensureMarkers(s.stroke);
   }
   for (const c of stagePlot.connections) {
-    if (c.isArrow) ensureMarker(c.color || '#14b8a6');
+    if (c.isArrow) ensureMarkers(c.color || '#14b8a6');
   }
   lines.push('</defs>');
 
@@ -122,9 +175,24 @@ export function buildStagePlotSVG(stagePlot: StagePlotData): string {
     }
   }
 
+  if (stagePlot.showRuler) {
+    const maxW = Math.floor(widthM);
+    for (let m = 0; m <= maxW; m++) {
+      lines.push(
+        `<text x="${pad + m * pxPerM}" y="${pad - 6}" fill="#6b7280" font-size="10" font-family="monospace" text-anchor="middle">${m}m</text>`
+      );
+    }
+    const maxD = Math.floor(depthM);
+    for (let m = 0; m <= maxD; m++) {
+      lines.push(
+        `<text x="${pad - 6}" y="${pad + m * pxPerM + 3}" fill="#6b7280" font-size="10" font-family="monospace" text-anchor="end">${m}m</text>`
+      );
+    }
+  }
+
   lines.push(`<line x1="${pad + stageW / 2}" y1="${pad}" x2="${pad + stageW / 2}" y2="${pad + stageD}" stroke="#334155" stroke-width="1" stroke-dasharray="5 5"/>`);
-  lines.push(`<text x="${pad + stageW / 2}" y="${pad - 14}" fill="#9ca3af" font-size="13" font-family="sans-serif" text-anchor="middle">${stagePlot.stageWidthMeters.toFixed(1)} m</text>`);
-  lines.push(`<text x="${pad - 16}" y="${pad + stageD / 2}" fill="#9ca3af" font-size="13" font-family="sans-serif" text-anchor="middle" transform="rotate(-90 ${pad - 16} ${pad + stageD / 2})">${stagePlot.stageDepthMeters.toFixed(1)} m</text>`);
+  lines.push(`<text x="${pad + stageW / 2}" y="${pad - 20}" fill="#9ca3af" font-size="13" font-family="sans-serif" text-anchor="middle">${stagePlot.stageWidthMeters.toFixed(1)} m</text>`);
+  lines.push(`<text x="${pad - 26}" y="${pad + stageD / 2}" fill="#9ca3af" font-size="13" font-family="sans-serif" text-anchor="middle" transform="rotate(-90 ${pad - 26} ${pad + stageD / 2})">${stagePlot.stageDepthMeters.toFixed(1)} m</text>`);
 
   const orderedShapes = orderShapesByLayers(stagePlot);
 
@@ -152,7 +220,7 @@ export function buildStagePlotSVG(stagePlot: StagePlotData): string {
       for (let i = 0; i < pts.length - 1; i += 2) {
         polyPts.push(`${(sx + pts[i] * pxPerM).toFixed(1)},${(sy + pts[i + 1] * pxPerM).toFixed(1)}`);
       }
-      const markerAttr = shape.kind === 'arrow' ? ` marker-end="url(#${ensureMarker(shape.stroke)})"` : '';
+      const markerAttr = shape.kind === 'arrow' ? ` marker-end="url(#${ensureMarkers(shape.stroke).endId})"` : '';
       lines.push(`<polyline points="${polyPts.join(' ')}" fill="none" stroke="${shape.stroke}" stroke-width="${Math.max(2, shape.strokeWidth)}"${markerAttr}/>`);
     } else if (shape.kind === 'image' && shape.imageDataUrl) {
       lines.push(`<image href="${escapeXml(shape.imageDataUrl)}" x="${sx}" y="${sy}" width="${sw}" height="${sh}" preserveAspectRatio="xMidYMid meet"/>`);
@@ -176,7 +244,10 @@ export function buildStagePlotSVG(stagePlot: StagePlotData): string {
     if (!fromShape || !toShape) continue;
     const routed = computeRoutedStageConnection(fromShape, toShape, conn, stagePlot.connections, pxPerM, pad);
     const color = conn.color || '#14b8a6';
-    const markerAttr = conn.isArrow ? ` marker-end="url(#${ensureMarker(color)})"` : '';
+    const markers = conn.isArrow ? ensureMarkers(color) : null;
+    const markerAttr = markers
+      ? ` marker-end="url(#${markers.endId})"${conn.direction === 'bi' ? ` marker-start="url(#${markers.startId})"` : ''}`
+      : '';
     const dashAttr = conn.dashed ? ' stroke-dasharray="6 4"' : '';
     lines.push(
       `<path d="M${routed.p1.x.toFixed(1)},${routed.p1.y.toFixed(1)} Q${routed.mid.x.toFixed(1)},${routed.mid.y.toFixed(1)} ${routed.p2.x.toFixed(1)},${routed.p2.y.toFixed(1)}" fill="none" stroke="${escapeXml(color)}" stroke-width="2.2"${dashAttr}${markerAttr}/>`
@@ -191,8 +262,9 @@ export function buildStagePlotSVG(stagePlot: StagePlotData): string {
     }
   }
 
-  const audY = stagePlot.audienceSide === 'top' ? 22 : pad + stageD + 26;
-  lines.push(`<text x="${pad + stageW / 2}" y="${audY}" fill="#f59e0b" font-size="13" font-family="sans-serif" font-weight="700" text-anchor="middle" letter-spacing="3">${escapeXml(stagePlot.stageOrientationLabel || 'PÚBLICO')}</text>`);
+  const audY = stagePlot.audienceSide === 'top' ? 18 : pad + stageD + 26;
+  const audText = `▲   ${stagePlot.stageOrientationLabel || 'PÚBLICO'}   ▲`;
+  lines.push(`<text x="${pad + stageW / 2}" y="${audY}" fill="#f59e0b" font-size="13" font-family="sans-serif" font-weight="700" text-anchor="middle" letter-spacing="3">${escapeXml(audText)}</text>`);
   lines.push('</svg>');
   return lines.join('\n');
 }
@@ -227,13 +299,13 @@ function drawCanvasArrowhead(
   ctx.restore();
 }
 
-export async function renderStagePlotOffscreenPNG(stagePlot: StagePlotData): Promise<{ dataUrl: string; width: number; height: number }> {
-  const pxPerM = 110;
-  const pad = 52;
-  const stageW = Math.max(2, stagePlot.stageWidthMeters) * pxPerM;
-  const stageD = Math.max(2, stagePlot.stageDepthMeters) * pxPerM;
-  const totalW = Math.round(stageW + pad * 2);
-  const totalH = Math.round(stageD + pad * 2 + 36);
+export async function renderStagePlotOffscreenPNG(
+  stagePlot: StagePlotData,
+  options?: { scale?: number; maxCanvasPx?: number }
+): Promise<{ dataUrl: string; width: number; height: number }> {
+  const { pxPerM, pad, stageW, stageD, totalW, totalH, scaleFactor } = computeStageExportLayout(stagePlot, options);
+  const widthM = Math.max(2, Number(stagePlot.stageWidthMeters) || 8);
+  const depthM = Math.max(2, Number(stagePlot.stageDepthMeters) || 6);
 
   const canvas = document.createElement('canvas');
   canvas.width = totalW;
@@ -248,14 +320,14 @@ export async function renderStagePlotOffscreenPNG(stagePlot: StagePlotData): Pro
 
   ctx.fillStyle = '#1b1e23';
   ctx.strokeStyle = '#64748b';
-  ctx.lineWidth = 2;
+  ctx.lineWidth = Math.max(1.5, 2 * scaleFactor);
   ctx.fillRect(pad, pad, stageW, stageD);
   ctx.strokeRect(pad, pad, stageW, stageD);
 
   if (stagePlot.showGrid) {
     const step = Math.max(0.25, stagePlot.gridStepMeters) * pxPerM;
     ctx.strokeStyle = '#262b33';
-    ctx.lineWidth = 1;
+    ctx.lineWidth = Math.max(0.8, 1 * scaleFactor);
     for (let x = step; x < stageW; x += step) {
       ctx.beginPath();
       ctx.moveTo(pad + x, pad);
@@ -270,13 +342,45 @@ export async function renderStagePlotOffscreenPNG(stagePlot: StagePlotData): Pro
     }
   }
 
+  // Dashed symmetry centerline
+  ctx.save();
+  ctx.strokeStyle = '#334155';
+  ctx.lineWidth = Math.max(1, 1 * scaleFactor);
+  ctx.setLineDash([5 * scaleFactor, 5 * scaleFactor]);
+  ctx.beginPath();
+  ctx.moveTo(pad + stageW / 2, pad);
+  ctx.lineTo(pad + stageW / 2, pad + stageD);
+  ctx.stroke();
+  ctx.restore();
+
+  // Ruler ticks & meter labels
+  if (stagePlot.showRuler) {
+    const tickFontPx = Math.max(9, Math.round(10 * scaleFactor));
+    ctx.fillStyle = '#6b7280';
+    ctx.font = `500 ${tickFontPx}px monospace`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'alphabetic';
+    const stepM = widthM > 20 ? 2 : 1;
+    for (let m = 0; m <= Math.floor(widthM); m += stepM) {
+      ctx.fillText(`${m}m`, pad + m * pxPerM, pad - Math.max(5, Math.round(6 * scaleFactor)));
+    }
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    const stepDM = depthM > 16 ? 2 : 1;
+    for (let m = 0; m <= Math.floor(depthM); m += stepDM) {
+      ctx.fillText(`${m}m`, pad - Math.max(5, Math.round(6 * scaleFactor)), pad + m * pxPerM);
+    }
+  }
+
+  const labelFontPx = Math.max(11, Math.round(13 * scaleFactor));
   ctx.fillStyle = '#9ca3af';
-  ctx.font = '600 13px sans-serif';
+  ctx.font = `600 ${labelFontPx}px sans-serif`;
   ctx.textAlign = 'center';
-  ctx.fillText(`${stagePlot.stageWidthMeters.toFixed(1)} m`, pad + stageW / 2, pad - 16);
+  ctx.textBaseline = 'alphabetic';
+  ctx.fillText(`${stagePlot.stageWidthMeters.toFixed(1)} m`, pad + stageW / 2, pad - Math.round(20 * scaleFactor));
 
   ctx.save();
-  ctx.translate(pad - 18, pad + stageD / 2);
+  ctx.translate(pad - Math.round(26 * scaleFactor), pad + stageD / 2);
   ctx.rotate(-Math.PI / 2);
   ctx.fillText(`${stagePlot.stageDepthMeters.toFixed(1)} m`, 0, 0);
   ctx.restore();
@@ -310,6 +414,8 @@ export async function renderStagePlotOffscreenPNG(stagePlot: StagePlotData): Pro
       ctx.translate(-cx, -cy);
     }
 
+    const strokeW = Math.max(1, (shape.strokeWidth ?? 1.8) * scaleFactor);
+
     if (shape.kind === 'circle' || shape.kind === 'ellipse') {
       const rx = shape.kind === 'circle' ? Math.min(sw, sh) / 2 : sw / 2;
       const ry = shape.kind === 'circle' ? Math.min(sw, sh) / 2 : sh / 2;
@@ -318,7 +424,7 @@ export async function renderStagePlotOffscreenPNG(stagePlot: StagePlotData): Pro
       ctx.fillStyle = shape.fill;
       ctx.fill();
       ctx.strokeStyle = shape.stroke;
-      ctx.lineWidth = shape.strokeWidth;
+      ctx.lineWidth = strokeW;
       ctx.stroke();
     } else if (shape.kind === 'polygon') {
       const verts = getPolygonVertices(cx, cy, Math.min(sw, sh) / 2, shape.sides ?? 6);
@@ -331,7 +437,7 @@ export async function renderStagePlotOffscreenPNG(stagePlot: StagePlotData): Pro
       ctx.fillStyle = shape.fill;
       ctx.fill();
       ctx.strokeStyle = shape.stroke;
-      ctx.lineWidth = shape.strokeWidth;
+      ctx.lineWidth = strokeW;
       ctx.stroke();
     } else if (shape.kind === 'line' || shape.kind === 'arrow') {
       const pts = shape.points && shape.points.length >= 4 ? shape.points : [0, 0, shape.width, 0];
@@ -343,7 +449,7 @@ export async function renderStagePlotOffscreenPNG(stagePlot: StagePlotData): Pro
         else ctx.lineTo(px, py);
       }
       ctx.strokeStyle = shape.stroke;
-      ctx.lineWidth = Math.max(2, shape.strokeWidth);
+      ctx.lineWidth = Math.max(2 * scaleFactor, strokeW);
       ctx.stroke();
       if (shape.kind === 'arrow' && pts.length >= 4) {
         const len = pts.length;
@@ -353,7 +459,8 @@ export async function renderStagePlotOffscreenPNG(stagePlot: StagePlotData): Pro
           sy + pts[len - 3] * pxPerM,
           sx + pts[len - 2] * pxPerM,
           sy + pts[len - 1] * pxPerM,
-          shape.stroke
+          shape.stroke,
+          Math.max(7, 9 * scaleFactor)
         );
       }
     } else if (shape.kind === 'image') {
@@ -367,17 +474,18 @@ export async function renderStagePlotOffscreenPNG(stagePlot: StagePlotData): Pro
     } else if (shape.kind !== 'text') {
       ctx.fillStyle = shape.fill;
       ctx.strokeStyle = shape.stroke;
-      ctx.lineWidth = shape.strokeWidth;
+      ctx.lineWidth = strokeW;
       ctx.fillRect(sx, sy, sw, sh);
       ctx.strokeRect(sx, sy, sw, sh);
     }
 
     if (shape.kind !== 'line' && shape.kind !== 'arrow' && shape.name) {
       ctx.fillStyle = shape.textColor || '#f8fafc';
-      ctx.font = `600 ${Math.max(10, shape.fontSize || 11)}px sans-serif`;
+      const fontPx = Math.max(9, Math.round((shape.fontSize || 11) * scaleFactor));
+      ctx.font = `600 ${fontPx}px sans-serif`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(shape.name, cx, cy, Math.max(40, sw - 8));
+      ctx.fillText(shape.name, cx, cy, Math.max(36, sw - 8));
     }
     ctx.restore();
   }
@@ -390,26 +498,32 @@ export async function renderStagePlotOffscreenPNG(stagePlot: StagePlotData): Pro
     const color = conn.color || '#14b8a6';
     ctx.save();
     ctx.strokeStyle = color;
-    ctx.lineWidth = 2.2;
-    if (conn.dashed) ctx.setLineDash([6, 4]);
+    ctx.lineWidth = Math.max(1.5, 2.2 * scaleFactor);
+    if (conn.dashed) ctx.setLineDash([6 * scaleFactor, 4 * scaleFactor]);
     ctx.beginPath();
     ctx.moveTo(routed.p1.x, routed.p1.y);
     ctx.quadraticCurveTo(routed.mid.x, routed.mid.y, routed.p2.x, routed.p2.y);
     ctx.stroke();
     ctx.setLineDash([]);
     if (conn.isArrow) {
-      drawCanvasArrowhead(ctx, routed.mid.x, routed.mid.y, routed.p2.x, routed.p2.y, color, 8);
+      const arrowSize = Math.max(6, 8 * scaleFactor);
+      drawCanvasArrowhead(ctx, routed.mid.x, routed.mid.y, routed.p2.x, routed.p2.y, color, arrowSize);
+      if (conn.direction === 'bi') {
+        drawCanvasArrowhead(ctx, routed.mid.x, routed.mid.y, routed.p1.x, routed.p1.y, color, arrowSize);
+      }
     }
     const badgeText = [conn.label, conn.channel ? `CH ${conn.channel}` : '', conn.lengthMeters ? `${conn.lengthMeters}m` : '']
       .filter(Boolean)
       .join(' · ');
     if (badgeText) {
-      const bw = Math.min(180, Math.max(94, badgeText.length * 6.5 + 16));
+      const badgeFontPx = Math.max(9, Math.round(10 * scaleFactor));
+      const bw = Math.min(240 * scaleFactor, Math.max(94 * scaleFactor, badgeText.length * 6.5 * scaleFactor + 16 * scaleFactor));
+      const bh = Math.round(18 * scaleFactor);
       ctx.fillStyle = '#141619';
-      ctx.fillRect(routed.mid.x - bw / 2, routed.mid.y - 9, bw, 18);
-      ctx.strokeRect(routed.mid.x - bw / 2, routed.mid.y - 9, bw, 18);
+      ctx.fillRect(routed.mid.x - bw / 2, routed.mid.y - bh / 2, bw, bh);
+      ctx.strokeRect(routed.mid.x - bw / 2, routed.mid.y - bh / 2, bw, bh);
       ctx.fillStyle = '#e5e7eb';
-      ctx.font = '500 10px sans-serif';
+      ctx.font = `500 ${badgeFontPx}px sans-serif`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(badgeText, routed.mid.x, routed.mid.y, bw - 8);
@@ -418,10 +532,11 @@ export async function renderStagePlotOffscreenPNG(stagePlot: StagePlotData): Pro
   }
 
   ctx.fillStyle = '#f59e0b';
-  ctx.font = '700 13px sans-serif';
+  ctx.font = `700 ${Math.max(11, Math.round(13 * scaleFactor))}px sans-serif`;
   ctx.textAlign = 'center';
-  const audY = stagePlot.audienceSide === 'top' ? 24 : pad + stageD + 26;
-  ctx.fillText(stagePlot.stageOrientationLabel || 'PÚBLICO', pad + stageW / 2, audY);
+  ctx.textBaseline = 'alphabetic';
+  const audY = stagePlot.audienceSide === 'top' ? Math.max(16, Math.round(20 * scaleFactor)) : pad + stageD + Math.round(26 * scaleFactor);
+  ctx.fillText(`▲   ${stagePlot.stageOrientationLabel || 'PÚBLICO'}   ▲`, pad + stageW / 2, audY);
 
   return { dataUrl: canvas.toDataURL('image/png'), width: totalW, height: totalH };
 }
@@ -480,28 +595,83 @@ export function buildDiagramSVG(diagram: DiagramDocument): string {
   const { ox, oy, w, h } = computeDiagramBounds(diagram);
   const lines: string[] = [];
   lines.push(`<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">`);
+  lines.push('<defs>');
+  const diagEndMarkers = new Map<string, string>();
+  const diagStartMarkers = new Map<string, string>();
+  const ensureDiagMarkers = (color: string) => {
+    if (!diagEndMarkers.has(color)) {
+      const idx = diagEndMarkers.size + 1;
+      const eid = `dedge-end-${idx}`;
+      const sid = `dedge-start-${idx}`;
+      diagEndMarkers.set(color, eid);
+      diagStartMarkers.set(color, sid);
+      lines.push(
+        `<marker id="${eid}" markerWidth="8" markerHeight="8" refX="6.5" refY="3.5" orient="auto" markerUnits="strokeWidth">` +
+          `<path d="M0,0 L0,7 L7.5,3.5 z" fill="${escapeXml(color)}"/>` +
+        `</marker>`
+      );
+      lines.push(
+        `<marker id="${sid}" markerWidth="8" markerHeight="8" refX="1" refY="3.5" orient="auto" markerUnits="strokeWidth">` +
+          `<path d="M7.5,0 L7.5,7 L0,3.5 z" fill="${escapeXml(color)}"/>` +
+        `</marker>`
+      );
+    }
+    return { endId: diagEndMarkers.get(color)!, startId: diagStartMarkers.get(color)! };
+  };
+
+  const resolvedEdges = diagram.edges.map((edge) => {
+    const src = diagram.nodes.find((n) => n.id === edge.source);
+    const dst = diagram.nodes.find((n) => n.id === edge.target);
+    const sp = src?.data.ports.find((p) => p.id === (edge.sourceHandle || edge.data?.sourcePortId));
+    const tp = dst?.data.ports.find((p) => p.id === (edge.targetHandle || edge.data?.targetPortId));
+    const compat = checkPortCompatibility(sp, tp);
+    const color =
+      compat.status === 'incompatible'
+        ? '#ef4444'
+        : compat.status === 'adapter'
+        ? '#f59e0b'
+        : edge.data?.color || '#14b8a6';
+    ensureDiagMarkers(color);
+    return { edge, src, dst, compat, color };
+  });
+  lines.push('</defs>');
   lines.push(`<rect width="${w}" height="${h}" fill="#141619"/>`);
 
   // Edges connected to exact port handle coords
-  for (const edge of diagram.edges) {
-    const src = diagram.nodes.find((n) => n.id === edge.source);
-    const dst = diagram.nodes.find((n) => n.id === edge.target);
+  for (const { edge, src, dst, compat, color } of resolvedEdges) {
     if (!src || !dst) continue;
     const p1 = getDiagramPortCoords(src, edge.sourceHandle || edge.data?.sourcePortId, ox, oy, 'right');
     const p2 = getDiagramPortCoords(dst, edge.targetHandle || edge.data?.targetPortId, ox, oy, 'left');
-    const color = edge.data?.color || '#14b8a6';
-    const c1x = p1.x + Math.max(45, Math.abs(p2.x - p1.x) * 0.4);
-    const c2x = p2.x - Math.max(45, Math.abs(p2.x - p1.x) * 0.4);
+    const routeType = edge.data?.routeType ?? 'bezier';
+    const mx = (p1.x + p2.x) / 2;
+    const my = (p1.y + p2.y) / 2;
+    let dAttr: string;
+    if (routeType === 'straight') {
+      dAttr = `M${p1.x},${p1.y} L${p2.x},${p2.y}`;
+    } else if (routeType === 'smoothstep') {
+      dAttr = `M${p1.x},${p1.y} L${mx},${p1.y} L${mx},${p2.y} L${p2.x},${p2.y}`;
+    } else {
+      const c1x = p1.x + Math.max(45, Math.abs(p2.x - p1.x) * 0.4);
+      const c2x = p2.x - Math.max(45, Math.abs(p2.x - p1.x) * 0.4);
+      dAttr = `M${p1.x},${p1.y} C${c1x},${p1.y} ${c2x},${p2.y} ${p2.x},${p2.y}`;
+    }
+
+    const markers = ensureDiagMarkers(color);
+    const dashAttr = compat.status === 'adapter' ? ' stroke-dasharray="6 3"' : '';
+    const markerAttrs = ` marker-end="url(#${markers.endId})"${edge.data?.direction === 'bi' ? ` marker-start="url(#${markers.startId})"` : ''}`;
     lines.push(
-      `<path d="M${p1.x},${p1.y} C${c1x},${p1.y} ${c2x},${p2.y} ${p2.x},${p2.y}" fill="none" stroke="${escapeXml(color)}" stroke-width="2.2"/>`
+      `<path d="${dAttr}" fill="none" stroke="${escapeXml(color)}" stroke-width="2.2"${dashAttr}${markerAttrs}/>`
     );
-    const labelText = [edge.data?.label, edge.data?.cableType, edge.data?.channel ? `CH ${edge.data.channel}` : '']
+    const labelText = [
+      edge.data?.label,
+      edge.data?.cableType,
+      edge.data?.channel ? `CH ${edge.data.channel}` : '',
+      compat.status === 'adapter' ? 'ADAPT.' : compat.status === 'incompatible' ? 'INCOMPATIBLE' : '',
+    ]
       .filter(Boolean)
       .join(' · ');
     if (labelText) {
-      const mx = (p1.x + p2.x) / 2;
-      const my = (p1.y + p2.y) / 2;
-      const bw = Math.min(190, Math.max(96, labelText.length * 6.3 + 16));
+      const bw = Math.min(220, Math.max(96, labelText.length * 6.3 + 16));
       lines.push(`<rect x="${mx - bw / 2}" y="${my - 10}" width="${bw}" height="18" rx="3" fill="#1b1e23" stroke="${escapeXml(color)}" stroke-width="1"/>`);
       lines.push(`<text x="${mx}" y="${my + 3}" fill="#e5e7eb" font-size="10" font-family="monospace" text-anchor="middle">${escapeXml(labelText)}</text>`);
     }
@@ -560,24 +730,73 @@ export async function renderDiagramOffscreenPNG(diagram: DiagramDocument): Promi
     if (!src || !dst) continue;
     const p1 = getDiagramPortCoords(src, edge.sourceHandle || edge.data?.sourcePortId, ox, oy, 'right');
     const p2 = getDiagramPortCoords(dst, edge.targetHandle || edge.data?.targetPortId, ox, oy, 'left');
-    const c1x = p1.x + Math.max(45, Math.abs(p2.x - p1.x) * 0.4);
-    const c2x = p2.x - Math.max(45, Math.abs(p2.x - p1.x) * 0.4);
+    const sp = src.data.ports.find((p) => p.id === (edge.sourceHandle || edge.data?.sourcePortId));
+    const tp = dst.data.ports.find((p) => p.id === (edge.targetHandle || edge.data?.targetPortId));
+    const compat = checkPortCompatibility(sp, tp);
+    const color =
+      compat.status === 'incompatible'
+        ? '#ef4444'
+        : compat.status === 'adapter'
+        ? '#f59e0b'
+        : edge.data?.color || '#14b8a6';
+    const routeType = edge.data?.routeType ?? 'bezier';
+    const mx = (p1.x + p2.x) / 2;
+    const my = (p1.y + p2.y) / 2;
 
-    ctx.strokeStyle = edge.data?.color || '#14b8a6';
+    ctx.save();
+    ctx.strokeStyle = color;
     ctx.lineWidth = 2.2;
+    if (compat.status === 'adapter') ctx.setLineDash([6, 3]);
     ctx.beginPath();
     ctx.moveTo(p1.x, p1.y);
-    ctx.bezierCurveTo(c1x, p1.y, c2x, p2.y, p2.x, p2.y);
+    let endFromX = mx;
+    let endFromY = my;
+    let startToX = mx;
+    let startToY = my;
+    if (routeType === 'straight') {
+      ctx.lineTo(p2.x, p2.y);
+      endFromX = p1.x;
+      endFromY = p1.y;
+      startToX = p2.x;
+      startToY = p2.y;
+    } else if (routeType === 'smoothstep') {
+      ctx.lineTo(mx, p1.y);
+      ctx.lineTo(mx, p2.y);
+      ctx.lineTo(p2.x, p2.y);
+      endFromX = mx;
+      endFromY = p2.y;
+      startToX = mx;
+      startToY = p1.y;
+    } else {
+      const c1x = p1.x + Math.max(45, Math.abs(p2.x - p1.x) * 0.4);
+      const c2x = p2.x - Math.max(45, Math.abs(p2.x - p1.x) * 0.4);
+      ctx.bezierCurveTo(c1x, p1.y, c2x, p2.y, p2.x, p2.y);
+      endFromX = c2x;
+      endFromY = p2.y;
+      startToX = c1x;
+      startToY = p1.y;
+    }
     ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
 
-    const labelText = [edge.data?.label, edge.data?.cableType, edge.data?.channel ? `CH ${edge.data.channel}` : '']
+    drawCanvasArrowhead(ctx, endFromX, endFromY, p2.x, p2.y, color, 8);
+    if (edge.data?.direction === 'bi') {
+      drawCanvasArrowhead(ctx, startToX, startToY, p1.x, p1.y, color, 8);
+    }
+
+    const labelText = [
+      edge.data?.label,
+      edge.data?.cableType,
+      edge.data?.channel ? `CH ${edge.data.channel}` : '',
+      compat.status === 'adapter' ? 'ADAPT.' : compat.status === 'incompatible' ? 'INCOMPATIBLE' : '',
+    ]
       .filter(Boolean)
       .join(' · ');
     if (labelText) {
-      const mx = (p1.x + p2.x) / 2;
-      const my = (p1.y + p2.y) / 2;
-      const bw = Math.min(180, Math.max(96, labelText.length * 6.3 + 16));
+      const bw = Math.min(220, Math.max(96, labelText.length * 6.3 + 16));
       ctx.fillStyle = '#1b1e23';
+      ctx.strokeStyle = color;
       ctx.fillRect(mx - bw / 2, my - 9, bw, 18);
       ctx.strokeRect(mx - bw / 2, my - 9, bw, 18);
       ctx.fillStyle = '#e5e7eb';
@@ -694,6 +913,25 @@ export async function exportDiagramToPDF(diagram: DiagramDocument): Promise<void
 
 export function exportInputListToXLSX(rows: InputChannelRow[], customCols: string[], filename: string): void {
   const data = rows.map((r) => {
+    if (r.rowType === 'section') {
+      const secRow: Record<string, string> = {
+        CH: '---',
+        Instrumento: r.instrument || 'SECCIÓN',
+        Músico: '',
+        Micrófono: '',
+        Modelo: '',
+        Tipo: '',
+        DI: '',
+        Pie: '',
+        Conexión: '',
+        'Phantom 48V': '',
+        'Stage Position': '',
+        Monitor: '',
+        Observaciones: r.notes || '',
+      };
+      for (const c of customCols) secRow[c] = '';
+      return secRow;
+    }
     const base: Record<string, string> = {
       CH: r.ch,
       Instrumento: r.instrument,
@@ -726,6 +964,11 @@ export function exportInputListToCSV(rows: InputChannelRow[], customCols: string
   const escape = (v: string) => `"${(v ?? '').replace(/"/g, '""')}"`;
   const csvLines = [headers.map(escape).join(',')];
   for (const r of rows) {
+    if (r.rowType === 'section') {
+      const line = ['---', r.instrument || 'SECCIÓN', '', '', '', '', '', '', '', '', '', '', r.notes || '', ...customCols.map(() => '')];
+      csvLines.push(line.map(escape).join(','));
+      continue;
+    }
     const line = [
       r.ch, r.instrument, r.musician, r.micBrand, r.model, r.micType, r.di, r.stand, r.connection,
       r.phantom48v ? 'Sí' : 'No', r.stagePosition, r.monitor, r.notes,
@@ -982,24 +1225,40 @@ export async function generateTechnicalDossierPDF(params: {
       ensureSpace(35);
       addSectionHeader(L.inputList);
       const customCols = project.inputListCustomColumns || [];
+      const colSpanCount = 9 + customCols.length;
       autoTable(doc, {
         startY: y,
         margin: { left: margin, right: margin, bottom: 20 },
         styles: { fontSize: customCols.length > 0 ? 7.2 : 8, cellPadding: 2 },
         headStyles: { fillColor: [20, 22, 25], textColor: [245, 158, 11] },
         head: [['CH', 'Instrumento', 'Micrófono / Modelo', 'DI', 'Pie', 'Conexión', '48V', 'Posición', 'Monitor', ...customCols]],
-        body: project.inputList.map((r) => [
-          r.ch,
-          r.instrument,
-          [r.micBrand, r.model].filter(Boolean).join(' ') || '-',
-          r.di || '-',
-          r.stand || '-',
-          r.connection || '-',
-          r.phantom48v ? '48V' : '-',
-          r.stagePosition || '-',
-          r.monitor || '-',
-          ...customCols.map((c) => r.customFields?.[c] || '-'),
-        ]),
+        body: project.inputList.map((r) => {
+          if (r.rowType === 'section') {
+            return [
+              {
+                content: r.instrument || 'SECCIÓN',
+                colSpan: colSpanCount,
+                styles: {
+                  fillColor: [39, 44, 54],
+                  textColor: [245, 158, 11],
+                  fontStyle: 'bold',
+                },
+              },
+            ];
+          }
+          return [
+            r.ch,
+            r.instrument,
+            [r.micBrand, r.model].filter(Boolean).join(' ') || '-',
+            r.di || '-',
+            r.stand || '-',
+            r.connection || '-',
+            r.phantom48v ? '48V' : '-',
+            r.stagePosition || '-',
+            r.monitor || '-',
+            ...customCols.map((c) => r.customFields?.[c] || '-'),
+          ];
+        }),
       });
       y = readTableFinalY(y) + 10;
     }
