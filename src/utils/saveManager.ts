@@ -116,6 +116,9 @@ export class ProjectSaveQueue {
   private latestRevisionById = new Map<string, number>();
   private savedRevisionById = new Map<string, number>();
   private pendingById = new Map<string, QueuedSaveEntry>();
+  private deletedProjectIds = new Set<string>();
+  private inFlightByProject = new Map<string, Promise<void>>();
+  private deleteChainByProject = new Map<string, Promise<void>>();
   private inFlightEntry: QueuedSaveEntry | null = null;
   private activeFlush: Promise<boolean> | null = null;
   private lastError: string | null = null;
@@ -127,6 +130,9 @@ export class ProjectSaveQueue {
   }
 
   enqueue(project: StageFlowProject, revisionSummary?: string, markDirty = true): number {
+    if (this.deletedProjectIds.has(project.id)) {
+      return 0;
+    }
     const prevRev = this.latestRevisionById.get(project.id) ?? 0;
     const nextRev = prevRev + 1;
     this.latestRevisionById.set(project.id, nextRev);
@@ -149,12 +155,19 @@ export class ProjectSaveQueue {
 
   hasPending(projectId?: string): boolean {
     if (projectId) {
+      if (this.deletedProjectIds.has(projectId)) return false;
       return (
         this.pendingById.has(projectId) ||
         this.inFlightEntry?.project.id === projectId
       );
     }
-    return this.pendingById.size > 0 || this.inFlightEntry !== null;
+    return this.pendingById.size > 0 || (
+      this.inFlightEntry !== null && !this.deletedProjectIds.has(this.inFlightEntry.project.id)
+    );
+  }
+
+  isDeleted(projectId: string): boolean {
+    return this.deletedProjectIds.has(projectId);
   }
 
   getLatestRevision(projectId: string): number {
@@ -171,7 +184,11 @@ export class ProjectSaveQueue {
 
   async flush(): Promise<boolean> {
     if (this.activeFlush) {
-      return this.activeFlush;
+      const ok = await this.activeFlush;
+      if (ok && this.pendingById.size > 0) {
+        return this.flush();
+      }
+      return ok;
     }
     if (this.pendingById.size === 0) {
       if (!this.lastError) {
@@ -180,10 +197,13 @@ export class ProjectSaveQueue {
       return !this.lastError;
     }
 
-    this.activeFlush = this.runSerializedLoop().finally(() => {
-      this.activeFlush = null;
+    const flushPromise = this.runSerializedLoop().finally(() => {
+      if (this.activeFlush === flushPromise) {
+        this.activeFlush = null;
+      }
     });
-    return this.activeFlush;
+    this.activeFlush = flushPromise;
+    return flushPromise;
   }
 
   private async runSerializedLoop(): Promise<boolean> {
@@ -192,20 +212,42 @@ export class ProjectSaveQueue {
       if (!nextKey) break;
       const entry = this.pendingById.get(nextKey)!;
       this.pendingById.delete(nextKey);
+
+      if (this.deletedProjectIds.has(entry.project.id)) {
+        continue;
+      }
+
       this.inFlightEntry = entry;
       this.lastError = null;
       this.onStatusChange?.('saving', null);
 
+      let settleInFlight!: () => void;
+      const inFlightSignal = new Promise<void>((resolve) => {
+        settleInFlight = resolve;
+      });
+      this.inFlightByProject.set(entry.project.id, inFlightSignal);
+
       try {
         const saved = await this.writer(entry.project, entry.revisionSummary);
+        if (this.deletedProjectIds.has(entry.project.id)) {
+          // Project was deleted while this write was in flight: discard result
+          continue;
+        }
         const prevSaved = this.savedRevisionById.get(entry.project.id) ?? 0;
         if (entry.revision > prevSaved) {
           this.savedRevisionById.set(entry.project.id, entry.revision);
         }
         const latestRev = this.latestRevisionById.get(entry.project.id) ?? entry.revision;
-        const isLatest = latestRev === entry.revision && !this.pendingById.has(entry.project.id);
+        const isLatest =
+          latestRev === entry.revision &&
+          !this.pendingById.has(entry.project.id) &&
+          !this.deletedProjectIds.has(entry.project.id);
         this.onProjectPersisted?.(saved, isLatest);
       } catch (err) {
+        if (this.deletedProjectIds.has(entry.project.id)) {
+          // Do not recover or surface errors for a project that was deleted
+          continue;
+        }
         const msg = err instanceof Error ? err.message : 'Error al escribir en IndexedDB';
         this.lastError = msg;
 
@@ -219,19 +261,72 @@ export class ProjectSaveQueue {
             revisionSummary: entry.revisionSummary,
           });
         }
-        this.inFlightEntry = null;
         this.onStatusChange?.('error', msg);
         return false;
       } finally {
+        if (this.inFlightByProject.get(entry.project.id) === inFlightSignal) {
+          this.inFlightByProject.delete(entry.project.id);
+        }
+        settleInFlight();
         this.inFlightEntry = null;
       }
     }
 
-    this.onStatusChange?.('saved', null);
+    if (this.pendingById.size === 0 && !this.lastError) {
+      this.onStatusChange?.('saved', null);
+    } else if (this.pendingById.size > 0 && !this.lastError) {
+      this.onStatusChange?.('dirty', null);
+    }
     return true;
   }
 
-  clearForProject(projectId: string): void {
+  /**
+   * Immediately cancels queued writes for `projectId`, tombstones it so no new or
+   * recovering writes can resurrect it, awaits any active in-flight write for that
+   * project to finish first, and then executes `deleter` serialized per project.
+   */
+  async deleteProject(projectId: string, deleter: () => Promise<void>): Promise<void> {
+    this.deletedProjectIds.add(projectId);
     this.pendingById.delete(projectId);
+
+    const prevDelete = this.deleteChainByProject.get(projectId) ?? Promise.resolve();
+    const runDelete = prevDelete.then(async () => {
+      const activeWrite = this.inFlightByProject.get(projectId);
+      if (activeWrite) {
+        await activeWrite;
+      }
+      this.pendingById.delete(projectId);
+      await deleter();
+      this.latestRevisionById.delete(projectId);
+      this.savedRevisionById.delete(projectId);
+      if (this.pendingById.size === 0 && !this.inFlightEntry && !this.lastError) {
+        this.onStatusChange?.('saved', null);
+      }
+    });
+
+    this.deleteChainByProject.set(projectId, runDelete);
+    try {
+      await runDelete;
+    } finally {
+      if (this.deleteChainByProject.get(projectId) === runDelete) {
+        this.deleteChainByProject.delete(projectId);
+      }
+    }
+  }
+
+  clearForProject(projectId: string): void {
+    this.deletedProjectIds.add(projectId);
+    this.pendingById.delete(projectId);
+  }
+
+  resetAll(): void {
+    this.pendingById.clear();
+    this.deletedProjectIds.clear();
+    this.latestRevisionById.clear();
+    this.savedRevisionById.clear();
+    this.lastError = null;
+    if (!this.inFlightEntry) {
+      this.onStatusChange?.('saved', null);
+    }
   }
 }

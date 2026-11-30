@@ -38,6 +38,22 @@ export class StageFlowDB extends Dexie {
             Object.assign(proj, migrated);
           });
       });
+    this.version(3)
+      .stores({
+        projects: 'id, schemaVersion, updatedAt, archived, metadata.showName',
+        libraries: 'id, category, name, createdAt',
+        revisions: 'id, projectId, savedAt',
+        settings: 'id',
+      })
+      .upgrade(async (tx) => {
+        await tx
+          .table('projects')
+          .toCollection()
+          .modify((proj: Partial<StageFlowProject>) => {
+            const migrated = migrateProject(proj);
+            Object.assign(proj, migrated);
+          });
+      });
   }
 }
 

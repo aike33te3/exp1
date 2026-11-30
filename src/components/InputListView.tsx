@@ -33,6 +33,7 @@ import {
   normalizeCellRange,
   parseTSVToInputRows,
   rowsToTSV,
+  sortInputRowsPreservingSections,
   type CellRangeRect,
 } from '../utils/inputListLogic';
 
@@ -447,18 +448,7 @@ export const InputListView: React.FC<InputListViewProps> = ({
     }
 
     if (sortField) {
-      list.sort((a, b) => {
-        if (sortField === 'ch') {
-          const na = parseInt(a.ch, 10);
-          const nb = parseInt(b.ch, 10);
-          if (!Number.isNaN(na) && !Number.isNaN(nb)) {
-            return sortAsc ? na - nb : nb - na;
-          }
-        }
-        return sortAsc
-          ? a[sortField].localeCompare(b[sortField])
-          : b[sortField].localeCompare(a[sortField]);
-      });
+      list = sortInputRowsPreservingSections(list, sortField, sortAsc);
     }
     return list;
   }, [rows, search, filterMode, sortField, sortAsc, report.rowWarnings]);

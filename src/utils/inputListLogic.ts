@@ -173,6 +173,54 @@ export function applyCellRangeBatchUpdate(
   });
 }
 
+export type InputListSortField = 'ch' | 'instrument' | 'musician' | 'connection' | 'stagePosition';
+
+/**
+ * Sorts Input List channel rows strictly within each section (`rowType === 'section'`),
+ * keeping section headers anchored to their own group and preserving relative section order.
+ */
+export function sortInputRowsPreservingSections(
+  rows: InputChannelRow[],
+  sortField: InputListSortField,
+  sortAsc: boolean
+): InputChannelRow[] {
+  const compareChannels = (a: InputChannelRow, b: InputChannelRow): number => {
+    if (sortField === 'ch') {
+      const na = parseInt(a.ch, 10);
+      const nb = parseInt(b.ch, 10);
+      if (!Number.isNaN(na) && !Number.isNaN(nb) && na !== nb) {
+        return sortAsc ? na - nb : nb - na;
+      }
+    }
+    const cmp = a[sortField].localeCompare(b[sortField], undefined, {
+      numeric: true,
+      sensitivity: 'base',
+    });
+    return sortAsc ? cmp : -cmp;
+  };
+
+  const leadingChannels: InputChannelRow[] = [];
+  const groups: { header: InputChannelRow; channels: InputChannelRow[] }[] = [];
+
+  for (const row of rows) {
+    if (row.rowType === 'section') {
+      groups.push({ header: row, channels: [] });
+    } else if (groups.length === 0) {
+      leadingChannels.push(row);
+    } else {
+      groups[groups.length - 1].channels.push(row);
+    }
+  }
+
+  leadingChannels.sort(compareChannels);
+  const result: InputChannelRow[] = [...leadingChannels];
+  for (const g of groups) {
+    g.channels.sort(compareChannels);
+    result.push(g.header, ...g.channels);
+  }
+  return result;
+}
+
 export function applyRectangularCellPaste(
   allRows: InputChannelRow[],
   displayedRowIds: string[],

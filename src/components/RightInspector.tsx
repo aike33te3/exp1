@@ -589,6 +589,17 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             />
           </label>
 
+          <label className="block space-y-1">
+            <span className="text-neutral-500">Categoría</span>
+            <input
+              type="text"
+              value={node.data.category ?? ''}
+              placeholder="Bloques personalizados"
+              onChange={(e) => updateNode((n) => ({ ...n, data: { ...n.data, category: e.target.value } }))}
+              className="w-full rounded border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#141619] px-2.5 py-1.5"
+            />
+          </label>
+
           <div className="grid grid-cols-3 gap-1.5">
             <label className="block space-y-1">
               <span className="text-neutral-500">Forma</span>

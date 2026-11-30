@@ -12,7 +12,34 @@ import type {
   StageFlowProject,
 } from '../types/stageflow';
 
-export const CURRENT_SCHEMA_VERSION = 2;
+export const CURRENT_SCHEMA_VERSION = 3;
+
+function normalizeInputRow(r: Partial<InputChannelRow>, idx: number): InputChannelRow {
+  const isSection = r.rowType === 'section';
+  return {
+    ...r,
+    id: r.id || `ch-migrated-${idx + 1}`,
+    rowType: isSection ? 'section' : 'channel',
+    ch: isSection ? (r.ch ?? '') : (r.ch ?? String(idx + 1)),
+    instrument: r.instrument ?? '',
+    musician: r.musician ?? '',
+    micBrand: r.micBrand ?? '',
+    model: r.model ?? '',
+    micType: r.micType ?? '',
+    di: r.di ?? '',
+    stand: r.stand ?? '',
+    connection: r.connection ?? '',
+    phantom48v: isSection ? false : Boolean(r.phantom48v),
+    stagePosition: r.stagePosition ?? '',
+    monitor: r.monitor ?? '',
+    notes: r.notes ?? '',
+    color: r.color,
+    linkedStageShapeId: r.linkedStageShapeId,
+    linkedDiagramNodeId: r.linkedDiagramNodeId,
+    linkedPortId: r.linkedPortId,
+    customFields: r.customFields && typeof r.customFields === 'object' ? { ...r.customFields } : {},
+  };
+}
 
 export function migrateProject(raw: Partial<StageFlowProject>): StageFlowProject {
   const now = Date.now();
@@ -83,27 +110,7 @@ export function migrateProject(raw: Partial<StageFlowProject>): StageFlowProject
       : [createBlankDiagram()];
 
   const inputList: InputChannelRow[] = Array.isArray(raw.inputList)
-    ? raw.inputList.map((r, idx) => ({
-        id: r.id || `ch-migrated-${idx + 1}`,
-        ch: r.ch ?? String(idx + 1),
-        instrument: r.instrument ?? '',
-        musician: r.musician ?? '',
-        micBrand: r.micBrand ?? '',
-        model: r.model ?? '',
-        micType: r.micType ?? '',
-        di: r.di ?? '',
-        stand: r.stand ?? '',
-        connection: r.connection ?? '',
-        phantom48v: Boolean(r.phantom48v),
-        stagePosition: r.stagePosition ?? '',
-        monitor: r.monitor ?? '',
-        notes: r.notes ?? '',
-        color: r.color,
-        linkedStageShapeId: r.linkedStageShapeId,
-        linkedDiagramNodeId: r.linkedDiagramNodeId,
-        linkedPortId: r.linkedPortId,
-        customFields: r.customFields && typeof r.customFields === 'object' ? { ...r.customFields } : {},
-      }))
+    ? raw.inputList.map((r, idx) => normalizeInputRow(r, idx))
     : [];
 
   const detectedCols = new Set<string>(Array.isArray(raw.inputListCustomColumns) ? raw.inputListCustomColumns : []);
@@ -167,7 +174,19 @@ export function migrateProject(raw: Partial<StageFlowProject>): StageFlowProject
         : diagrams[0].id,
     inputList,
     inputListCustomColumns: Array.from(detectedCols),
-    inputListTemplates: Array.isArray(raw.inputListTemplates) ? raw.inputListTemplates : [],
+    inputListTemplates: Array.isArray(raw.inputListTemplates)
+      ? raw.inputListTemplates.map((tpl, tIdx) => ({
+          ...tpl,
+          id: tpl.id || `iltpl-${tIdx + 1}`,
+          name: tpl.name || `Plantilla ${tIdx + 1}`,
+          rows: Array.isArray(tpl.rows)
+            ? tpl.rows.map((tr, rIdx) => {
+                const { id: _ignored, ...rest } = normalizeInputRow(tr, rIdx);
+                return rest;
+              })
+            : [],
+        }))
+      : [],
     technicalRider: {
       subtitle: raw.technicalRider?.subtitle ?? 'Documento técnico de producción',
       logoDataUrl: raw.technicalRider?.logoDataUrl,
@@ -285,5 +304,146 @@ export function validateWorkspaceBackup(raw: unknown): {
     projects: normalizedProjects,
     libraries,
     settings,
+  };
+}
+
+/**
+ * Deep-clones a project for duplication with fresh unique IDs across the project
+ * and its internal entities while preserving all cross-module links.
+ */
+export function duplicateProjectRecord(
+  orig: StageFlowProject,
+  uidFn: (prefix: string) => string
+): StageFlowProject {
+  const cloned = structuredClone(orig);
+  const now = Date.now();
+
+  const layerIdMap = new Map<string, string>();
+  const shapeIdMap = new Map<string, string>();
+  const channelIdMap = new Map<string, string>();
+  const diagIdMap = new Map<string, string>();
+  const nodeIdMap = new Map<string, string>();
+  const portIdMap = new Map<string, string>();
+  const matIdMap = new Map<string, string>();
+
+  for (const l of cloned.stagePlot.layers) {
+    layerIdMap.set(l.id, uidFn('layer'));
+  }
+  for (const s of cloned.stagePlot.shapes) {
+    shapeIdMap.set(s.id, uidFn('shp'));
+  }
+  for (const r of cloned.inputList) {
+    channelIdMap.set(r.id, uidFn('ch'));
+  }
+  for (const d of cloned.diagrams) {
+    diagIdMap.set(d.id, uidFn('diag'));
+    for (const n of d.nodes) {
+      nodeIdMap.set(n.id, uidFn('dnode'));
+      for (const p of n.data.ports || []) {
+        portIdMap.set(p.id, uidFn('port'));
+      }
+    }
+  }
+  for (const m of cloned.inventory) {
+    matIdMap.set(m.id, uidFn('mat'));
+  }
+
+  return {
+    ...cloned,
+    id: uidFn('proj'),
+    schemaVersion: CURRENT_SCHEMA_VERSION,
+    createdAt: now,
+    updatedAt: now,
+    archived: false,
+    metadata: {
+      ...cloned.metadata,
+      showName: `${cloned.metadata.showName} (Copia)`,
+    },
+    stagePlot: {
+      ...cloned.stagePlot,
+      layers: cloned.stagePlot.layers.map((l) => ({
+        ...l,
+        id: layerIdMap.get(l.id) ?? uidFn('layer'),
+      })),
+      shapes: cloned.stagePlot.shapes.map((s) => ({
+        ...s,
+        id: shapeIdMap.get(s.id) ?? uidFn('shp'),
+        layerId: layerIdMap.get(s.layerId) ?? s.layerId,
+        linkedChannelIds: s.linkedChannelIds?.map((cid) => channelIdMap.get(cid) ?? cid),
+      })),
+      connections: cloned.stagePlot.connections.map((c) => ({
+        ...c,
+        id: uidFn('sconn'),
+        fromShapeId: shapeIdMap.get(c.fromShapeId) ?? c.fromShapeId,
+        toShapeId: shapeIdMap.get(c.toShapeId) ?? c.toShapeId,
+      })),
+    },
+    diagrams: cloned.diagrams.map((d) => ({
+      ...d,
+      id: diagIdMap.get(d.id) ?? uidFn('diag'),
+      nodes: d.nodes.map((n) => ({
+        ...n,
+        id: nodeIdMap.get(n.id) ?? uidFn('dnode'),
+        data: {
+          ...n.data,
+          ports: (n.data.ports || []).map((p) => ({
+            ...p,
+            id: portIdMap.get(p.id) ?? uidFn('port'),
+          })),
+        },
+      })),
+      edges: d.edges.map((e) => ({
+        ...e,
+        id: uidFn('edge'),
+        source: nodeIdMap.get(e.source) ?? e.source,
+        target: nodeIdMap.get(e.target) ?? e.target,
+        sourceHandle: e.sourceHandle ? portIdMap.get(e.sourceHandle) ?? e.sourceHandle : undefined,
+        targetHandle: e.targetHandle ? portIdMap.get(e.targetHandle) ?? e.targetHandle : undefined,
+        data: {
+          ...e.data,
+          sourcePortId: portIdMap.get(e.data.sourcePortId) ?? e.data.sourcePortId,
+          targetPortId: portIdMap.get(e.data.targetPortId) ?? e.data.targetPortId,
+        },
+      })),
+    })),
+    activeDiagramId: diagIdMap.get(cloned.activeDiagramId) ?? cloned.activeDiagramId,
+    inputList: cloned.inputList.map((r) => ({
+      ...r,
+      id: channelIdMap.get(r.id) ?? uidFn('ch'),
+      linkedStageShapeId: r.linkedStageShapeId ? shapeIdMap.get(r.linkedStageShapeId) ?? r.linkedStageShapeId : undefined,
+      linkedDiagramNodeId: r.linkedDiagramNodeId ? nodeIdMap.get(r.linkedDiagramNodeId) ?? r.linkedDiagramNodeId : undefined,
+      linkedPortId: r.linkedPortId ? portIdMap.get(r.linkedPortId) ?? r.linkedPortId : undefined,
+    })),
+    inputListTemplates: (cloned.inputListTemplates || []).map((t) => ({
+      ...t,
+      id: uidFn('iltpl'),
+    })),
+    technicalRider: {
+      ...cloned.technicalRider,
+      sections: cloned.technicalRider.sections.map((sec) => ({
+        ...sec,
+        id: uidFn('rsec'),
+      })),
+    },
+    hospitalityRider: {
+      ...cloned.hospitalityRider,
+      items: cloned.hospitalityRider.items.map((item) => ({
+        ...item,
+        id: uidFn('hosp'),
+      })),
+    },
+    inventory: cloned.inventory.map((m) => ({
+      ...m,
+      id: matIdMap.get(m.id) ?? uidFn('mat'),
+    })),
+    budget: cloned.budget.map((b) => ({
+      ...b,
+      id: uidFn('bud'),
+      linkedMaterialId: b.linkedMaterialId ? matIdMap.get(b.linkedMaterialId) ?? b.linkedMaterialId : undefined,
+    })),
+    schedule: cloned.schedule.map((ev) => ({
+      ...ev,
+      id: uidFn('sch'),
+    })),
   };
 }

@@ -15,6 +15,7 @@ import {
   parseSpreadsheetJsonToInputRows,
   parseTSVToInputRows,
   rowsToTSV,
+  sortInputRowsPreservingSections,
 } from './inputListLogic';
 
 test('rowsToTSV and parseTSVToInputRows preserve standard, section, and customFields columns round-trip', () => {
@@ -400,4 +401,69 @@ test('buildDiagramSVG aligns ports, supports smoothstep/straight routes, and hig
   assert.ok(svg.includes('Master L · XLR · CH L'));
   assert.ok(svg.includes('#ef4444'));
   assert.ok(svg.includes('INCOMPATIBLE'));
+});
+
+test('sortInputRowsPreservingSections sorts channels strictly inside each section without moving headers', () => {
+  const mkRow = (
+    id: string,
+    overrides: Partial<InputChannelRow>
+  ): InputChannelRow => ({
+    id,
+    rowType: 'channel',
+    ch: '',
+    instrument: '',
+    musician: '',
+    micBrand: '',
+    model: '',
+    micType: '',
+    di: '',
+    stand: '',
+    connection: '',
+    phantom48v: false,
+    stagePosition: '',
+    monitor: '',
+    notes: '',
+    ...overrides,
+  });
+
+  const rows: InputChannelRow[] = [
+    mkRow('lead-b', { ch: '2', instrument: 'Zeta Intro', musician: 'Luis', connection: 'SB-02' }),
+    mkRow('lead-a', { ch: '1', instrument: 'Alfa Intro', musician: 'Ana', connection: 'SB-01' }),
+    mkRow('sec-drums', { rowType: 'section', instrument: 'BATERÍA' }),
+    mkRow('d-10', { ch: '10', instrument: 'Tom 2', musician: 'Carlos', connection: 'SB-10' }),
+    mkRow('d-3', { ch: '3', instrument: 'Bombo', musician: 'Carlos', connection: 'SB-03' }),
+    mkRow('d-5', { ch: '5', instrument: 'Caja', musician: 'Carlos', connection: 'SB-05' }),
+    mkRow('sec-empty', { rowType: 'section', instrument: 'METALES (Vacía)' }),
+    mkRow('sec-vox', { rowType: 'section', instrument: 'VOCES' }),
+    mkRow('v-2', { ch: '12', instrument: 'Coro 2', musician: 'Sofía', connection: 'SB-12' }),
+    mkRow('v-1', { ch: '11', instrument: 'Voz Principal', musician: 'Marta', connection: 'SB-11' }),
+  ];
+
+  // Sort by numeric channel ascending
+  const byChAsc = sortInputRowsPreservingSections(rows, 'ch', true);
+  assert.deepEqual(
+    byChAsc.map((r) => r.id),
+    ['lead-a', 'lead-b', 'sec-drums', 'd-3', 'd-5', 'd-10', 'sec-empty', 'sec-vox', 'v-1', 'v-2']
+  );
+
+  // Sort by instrument descending (headers stay anchored, channels never cross sections)
+  const byInstDesc = sortInputRowsPreservingSections(rows, 'instrument', false);
+  assert.deepEqual(
+    byInstDesc.map((r) => r.id),
+    ['lead-b', 'lead-a', 'sec-drums', 'd-10', 'd-5', 'd-3', 'sec-empty', 'sec-vox', 'v-1', 'v-2']
+  );
+
+  // Sort by connection ascending
+  const byConnAsc = sortInputRowsPreservingSections(rows, 'connection', true);
+  assert.equal(byConnAsc[2].id, 'sec-drums');
+  assert.deepEqual(
+    byConnAsc.slice(3, 6).map((r) => r.ch),
+    ['3', '5', '10']
+  );
+  assert.equal(byConnAsc[6].id, 'sec-empty');
+  assert.equal(byConnAsc[7].id, 'sec-vox');
+  assert.deepEqual(
+    byConnAsc.slice(8, 10).map((r) => r.id),
+    ['v-1', 'v-2']
+  );
 });

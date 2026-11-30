@@ -1,12 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import type { DiagramDocument } from '../types/stageflow';
+import type { DiagramBlockLibraryPayload, DiagramDocument, LibraryItem } from '../types/stageflow';
 import {
   alignDiagramNodes,
   applyDiagramEdgesDeletion,
   applyDiagramNodesDeletion,
   distributeDiagramNodes,
   duplicateDiagramNodes,
+  instantiateDiagramNodeFromLibraryItem,
+  isDiagramBlockLibraryItem,
+  serializeDiagramNodeToLibraryItem,
 } from './diagramLogic';
 
 function makeSampleDiagram(): DiagramDocument {
@@ -140,4 +143,127 @@ test('alignDiagramNodes, distributeDiagramNodes, and duplicateDiagramNodes work 
   assert.equal(dup.createdIds.length, 2);
   assert.equal(dup.nextNodes[3].data.label, 'Stagebox (Copia)');
   assert.notEqual(dup.nextNodes[3].data.ports[0].id, diag.nodes[0].data.ports[0].id);
+});
+
+test('duplicateDiagramNodes duplicates internal edges between selected nodes and omits external edges', () => {
+  const diag = makeSampleDiagram();
+  let seq = 1;
+  const uid = (pfx: string) => `${pfx}-dup-${seq++}`;
+
+  // Select n1 and n2 ONLY (e1 is internal n1->n2; e2 goes from n2->n3 so it MUST NOT be duplicated)
+  const res = duplicateDiagramNodes(diag.nodes, ['n1', 'n2'], uid, diag.edges);
+
+  assert.equal(res.createdIds.length, 2);
+  assert.equal(res.nextNodes.length, 5);
+  assert.equal(res.createdEdgeIds.length, 1);
+  assert.equal(res.nextEdges.length, 3);
+
+  const dupN1 = res.nextNodes.find((n) => n.id === res.createdIds[0])!;
+  const dupN2 = res.nextNodes.find((n) => n.id === res.createdIds[1])!;
+  const dupEdge = res.nextEdges.find((e) => e.id === res.createdEdgeIds[0])!;
+
+  // Edge connects new nodes & remapped port handles cleanly
+  assert.equal(dupEdge.source, dupN1.id);
+  assert.equal(dupEdge.target, dupN2.id);
+  assert.equal(dupEdge.sourceHandle, dupN1.data.ports[0].id);
+  assert.equal(dupEdge.targetHandle, dupN2.data.ports[0].id);
+  assert.equal(dupEdge.data.sourcePortId, dupN1.data.ports[0].id);
+  assert.equal(dupEdge.data.targetPortId, dupN2.data.ports[0].id);
+
+  // Preserves edge metadata (route, cableType, direction, color, label)
+  assert.equal(dupEdge.data.cableType, 'AES50');
+  assert.equal(dupEdge.data.routeType, 'smoothstep');
+  assert.equal(dupEdge.data.direction, 'bi');
+  assert.equal(dupEdge.data.label, 'Snake Digital');
+
+  // Originals remain untouched
+  assert.equal(diag.nodes.length, 3);
+  assert.equal(diag.edges.length, 2);
+  assert.equal(diag.edges[0].source, 'n1');
+  assert.equal(diag.edges[0].target, 'n2');
+});
+
+test('serializeDiagramNodeToLibraryItem and instantiateDiagramNodeFromLibraryItem preserve full block fidelity & legacy fallback', () => {
+  const diag = makeSampleDiagram();
+  const customNode = {
+    ...diag.nodes[1],
+    data: {
+      ...diag.nodes[1].data,
+      label: 'Mesa FOH Custom',
+      category: 'Consolas',
+      description: 'Dante + AES50 redundante',
+      kind: 'console' as const,
+      color: '#2a1f16',
+      borderColor: '#ec4899',
+      width: 340,
+      height: 180,
+      ports: [
+        {
+          id: 'orig-p1',
+          name: 'Dante Pri',
+          direction: 'bidir' as const,
+          connectorType: 'Ethernet' as const,
+          signalType: 'network' as const,
+          customProperties: { VLAN: '10', Redundancia: 'Primary' },
+        },
+      ],
+    },
+  };
+
+  const serialized = serializeDiagramNodeToLibraryItem(customNode);
+  const libItem: LibraryItem = {
+    id: 'lib-custom-1',
+    createdAt: 123456,
+    ...serialized,
+  };
+
+  assert.equal(isDiagramBlockLibraryItem(libItem), true);
+  assert.equal(libItem.category, 'Consolas');
+  const payload = libItem.payload as DiagramBlockLibraryPayload | undefined;
+  assert.equal(payload?.payloadKind, 'diagram-block-v1');
+
+  let seq = 1;
+  const restored = instantiateDiagramNodeFromLibraryItem(libItem, { x: 500, y: 300 }, (p) => `${p}-new-${seq++}`);
+  assert.equal(restored.position.x, 500);
+  assert.equal(restored.position.y, 300);
+  assert.equal(restored.data.label, 'Mesa FOH Custom');
+  assert.equal(restored.data.category, 'Consolas');
+  assert.equal(restored.data.kind, 'console');
+  assert.equal(restored.data.description, 'Dante + AES50 redundante');
+  assert.equal(restored.data.color, '#2a1f16');
+  assert.equal(restored.data.borderColor, '#ec4899');
+  assert.equal(restored.data.width, 340);
+  assert.equal(restored.data.height, 180);
+  assert.equal(restored.data.ports.length, 1);
+  assert.notEqual(restored.data.ports[0].id, 'orig-p1');
+  assert.deepEqual(restored.data.ports[0].customProperties, { VLAN: '10', Redundancia: 'Primary' });
+
+  // Zero-port custom block is recognized & round-trips with dimensions/colors
+  const zeroPortBlock = serializeDiagramNodeToLibraryItem({
+    ...customNode,
+    data: { ...customNode.data, label: 'Nota / Zona', ports: [], width: 300, height: 90 },
+  });
+  const zeroLibItem: LibraryItem = { id: 'lib-zero', createdAt: 123456, ...zeroPortBlock };
+  assert.equal(isDiagramBlockLibraryItem(zeroLibItem), true);
+  const zeroRestored = instantiateDiagramNodeFromLibraryItem(zeroLibItem, { x: 10, y: 20 }, (p) => `${p}-z-${seq++}`);
+  assert.equal(zeroRestored.data.ports.length, 0);
+  assert.equal(zeroRestored.data.width, 300);
+  assert.equal(zeroRestored.data.height, 90);
+
+  // Legacy library item without payload still instantiates cleanly
+  const legacyLibItem: LibraryItem = {
+    id: 'lib-legacy',
+    category: 'Bloques personalizados',
+    name: 'Legacy Stagebox',
+    color: '#14b8a6',
+    notes: 'Bloque antiguo',
+    createdAt: 1000,
+    ports: [{ id: 'lp1', name: 'XLR 1', direction: 'out', connectorType: 'XLR', signalType: 'audio-mic' }],
+  };
+  assert.equal(isDiagramBlockLibraryItem(legacyLibItem), true);
+  const legacyNode = instantiateDiagramNodeFromLibraryItem(legacyLibItem, { x: 40, y: 50 }, (p) => `${p}-leg-${seq++}`);
+  assert.equal(legacyNode.data.label, 'Legacy Stagebox');
+  assert.equal(legacyNode.data.borderColor, '#14b8a6');
+  assert.equal(legacyNode.data.ports.length, 1);
+  assert.notEqual(legacyNode.data.ports[0].id, 'lp1');
 });

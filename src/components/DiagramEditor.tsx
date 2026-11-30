@@ -64,6 +64,9 @@ import {
   applyDiagramNodesDeletion,
   distributeDiagramNodes,
   duplicateDiagramNodes,
+  instantiateDiagramNodeFromLibraryItem,
+  isDiagramBlockLibraryItem,
+  serializeDiagramNodeToLibraryItem,
 } from '../utils/diagramLogic';
 import {
   buildDiagramSVG,
@@ -407,6 +410,21 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
 
   const [multiSelectedNodeIds, setMultiSelectedNodeIds] = useState<string[]>([]);
   const [multiSelectedEdgeIds, setMultiSelectedEdgeIds] = useState<string[]>([]);
+  const multiSelectedNodeIdsRef = useRef<string[]>([]);
+  const multiSelectedEdgeIdsRef = useRef<string[]>([]);
+
+  const sameIds = (a: string[], b: string[]) =>
+    a.length === b.length && a.every((v, i) => v === b[i]);
+
+  const updateMultiSelectedNodes = useCallback((next: string[]) => {
+    multiSelectedNodeIdsRef.current = next;
+    setMultiSelectedNodeIds((prev) => (sameIds(prev, next) ? prev : next));
+  }, []);
+
+  const updateMultiSelectedEdges = useCallback((next: string[]) => {
+    multiSelectedEdgeIdsRef.current = next;
+    setMultiSelectedEdgeIds((prev) => (sameIds(prev, next) ? prev : next));
+  }, []);
 
   const computeCompatMap = useCallback((diag: DiagramDocument | undefined) => {
     const map = new Map<string, ReturnType<typeof checkPortCompatibility>>();
@@ -502,8 +520,8 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
 
   useEffect(() => {
     if (!activeDiagram) return;
-    setNodes(toFlowNodes(activeDiagram.nodes, multiSelectedNodeIds));
-    setEdges(toFlowEdges(activeDiagram.edges, compatibilityMap, multiSelectedEdgeIds));
+    setNodes(toFlowNodes(activeDiagram.nodes, multiSelectedNodeIdsRef.current));
+    setEdges(toFlowEdges(activeDiagram.edges, compatibilityMap, multiSelectedEdgeIdsRef.current));
     setDiagNameEdit(activeDiagram.name);
   }, [
     activeDiagram?.id,
@@ -512,8 +530,6 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
     selectedNodeId,
     selectedEdgeId,
     compatibilityMap,
-    multiSelectedNodeIds,
-    multiSelectedEdgeIds,
     toFlowNodes,
     toFlowEdges,
     setNodes,
@@ -522,9 +538,9 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
 
   // Clear multi-select when switching diagrams
   useEffect(() => {
-    setMultiSelectedNodeIds([]);
-    setMultiSelectedEdgeIds([]);
-  }, [activeDiagramId]);
+    updateMultiSelectedNodes([]);
+    updateMultiSelectedEdges([]);
+  }, [activeDiagramId, updateMultiSelectedEdges, updateMultiSelectedNodes]);
 
   const commitDiagramUpdater = useCallback(
     (updater: (curr: DiagramDocument) => DiagramDocument) => {
@@ -538,11 +554,11 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
       diagramsRef.current = nextDiagrams;
 
       const nextCompat = computeCompatMap(updatedDiag);
-      setNodes(toFlowNodes(updatedDiag.nodes, multiSelectedNodeIds));
-      setEdges(toFlowEdges(updatedDiag.edges, nextCompat, multiSelectedEdgeIds));
+      setNodes(toFlowNodes(updatedDiag.nodes, multiSelectedNodeIdsRef.current));
+      setEdges(toFlowEdges(updatedDiag.edges, nextCompat, multiSelectedEdgeIdsRef.current));
       onChangeDiagrams(nextDiagrams);
     },
-    [computeCompatMap, multiSelectedNodeIds, multiSelectedEdgeIds, onChangeDiagrams, setEdges, setNodes, toFlowEdges, toFlowNodes]
+    [computeCompatMap, onChangeDiagrams, setEdges, setNodes, toFlowEdges, toFlowNodes]
   );
 
   const syncPositionsFromNodes = useCallback(
@@ -564,11 +580,12 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
       if (deletedNodes.length === 0) return;
       const deletedIds = deletedNodes.map((n) => n.id);
       const delSet = new Set(deletedIds);
+      const nextSel = multiSelectedNodeIdsRef.current.filter((id) => !delSet.has(id));
+      updateMultiSelectedNodes(nextSel);
       commitDiagramUpdater((curr) => applyDiagramNodesDeletion(curr, deletedIds));
       if (selectedNodeId && delSet.has(selectedNodeId)) onSelectNode(null);
-      setMultiSelectedNodeIds((prev) => prev.filter((id) => !delSet.has(id)));
     },
-    [commitDiagramUpdater, onSelectNode, selectedNodeId]
+    [commitDiagramUpdater, onSelectNode, selectedNodeId, updateMultiSelectedNodes]
   );
 
   const handleEdgesDelete = useCallback(
@@ -576,19 +593,20 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
       if (deletedEdges.length === 0) return;
       const deletedIds = deletedEdges.map((e) => e.id);
       const delSet = new Set(deletedIds);
+      const nextSel = multiSelectedEdgeIdsRef.current.filter((id) => !delSet.has(id));
+      updateMultiSelectedEdges(nextSel);
       commitDiagramUpdater((curr) => applyDiagramEdgesDeletion(curr, deletedIds));
       if (selectedEdgeId && delSet.has(selectedEdgeId)) onSelectEdge(null);
-      setMultiSelectedEdgeIds((prev) => prev.filter((id) => !delSet.has(id)));
     },
-    [commitDiagramUpdater, onSelectEdge, selectedEdgeId]
+    [commitDiagramUpdater, onSelectEdge, selectedEdgeId, updateMultiSelectedEdges]
   );
 
   const handleSelectionChange = useCallback(
     ({ nodes: selNodes, edges: selEdges }: OnSelectionChangeParams) => {
       const nodeIds = selNodes.map((n) => n.id);
       const edgeIds = selEdges.map((e) => e.id);
-      setMultiSelectedNodeIds(nodeIds);
-      setMultiSelectedEdgeIds(edgeIds);
+      updateMultiSelectedNodes(nodeIds);
+      updateMultiSelectedEdges(edgeIds);
       if (nodeIds.length === 1 && edgeIds.length === 0) {
         if (selectedNodeId !== nodeIds[0]) onSelectNode(nodeIds[0]);
         if (selectedEdgeId !== null) onSelectEdge(null);
@@ -597,7 +615,7 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
         if (selectedNodeId !== null) onSelectNode(null);
       }
     },
-    [onSelectEdge, onSelectNode, selectedEdgeId, selectedNodeId]
+    [onSelectEdge, onSelectNode, selectedEdgeId, selectedNodeId, updateMultiSelectedEdges, updateMultiSelectedNodes]
   );
 
   const onConnect = useCallback(
@@ -631,16 +649,16 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
         },
       };
 
+      updateMultiSelectedNodes([]);
+      updateMultiSelectedEdges([newEdge.id]);
       commitDiagramUpdater((curr) => ({
         ...curr,
         edges: [...curr.edges, newEdge],
       }));
       onSelectEdge(newEdge.id);
       onSelectNode(null);
-      setMultiSelectedNodeIds([]);
-      setMultiSelectedEdgeIds([newEdge.id]);
     },
-    [commitDiagramUpdater, onSelectEdge, onSelectNode]
+    [commitDiagramUpdater, onSelectEdge, onSelectNode, updateMultiSelectedEdges, updateMultiSelectedNodes]
   );
 
   const handleAddNodePreset = (preset: {
@@ -666,14 +684,14 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
         ports: preset.ports.map((p) => ({ ...p, id: createUid('port') })),
       },
     };
+    updateMultiSelectedNodes([newNode.id]);
+    updateMultiSelectedEdges([]);
     commitDiagramUpdater((curr) => ({
       ...curr,
       nodes: [...curr.nodes, newNode],
     }));
     onSelectNode(newNode.id);
     onSelectEdge(null);
-    setMultiSelectedNodeIds([newNode.id]);
-    setMultiSelectedEdgeIds([]);
   };
 
   const effectiveSelectedNodeIds = useMemo(() => {
@@ -690,21 +708,26 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
     if (effectiveSelectedNodeIds.length === 0) return;
     let firstCreated: string | null = null;
     let createdIdsList: string[] = [];
+    let createdEdgeIdsList: string[] = [];
     commitDiagramUpdater((curr) => {
-      const { nextNodes, createdIds } = duplicateDiagramNodes(
+      const { nextNodes, nextEdges, createdIds, createdEdgeIds } = duplicateDiagramNodes(
         curr.nodes,
         effectiveSelectedNodeIds,
-        createUid
+        createUid,
+        curr.edges
       );
       createdIdsList = createdIds;
+      createdEdgeIdsList = createdEdgeIds;
       firstCreated = createdIds[0] ?? null;
-      return { ...curr, nodes: nextNodes };
+      updateMultiSelectedNodes(createdIds);
+      updateMultiSelectedEdges(createdEdgeIds);
+      return { ...curr, nodes: nextNodes, edges: nextEdges };
     });
     if (firstCreated) {
       onSelectNode(firstCreated);
       onSelectEdge(null);
-      setMultiSelectedNodeIds(createdIdsList);
-      setMultiSelectedEdgeIds([]);
+      updateMultiSelectedNodes(createdIdsList);
+      updateMultiSelectedEdges(createdEdgeIdsList);
     }
   };
 
@@ -786,6 +809,8 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
 
   const handleDeleteSelected = () => {
     if (effectiveSelectedEdgeIds.length === 0 && effectiveSelectedNodeIds.length === 0) return;
+    updateMultiSelectedNodes([]);
+    updateMultiSelectedEdges([]);
     commitDiagramUpdater((curr) => {
       let next = curr;
       if (effectiveSelectedNodeIds.length > 0) {
@@ -798,8 +823,6 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
     });
     onSelectNode(null);
     onSelectEdge(null);
-    setMultiSelectedNodeIds([]);
-    setMultiSelectedEdgeIds([]);
   };
 
   const handleAlign = (mode: 'left' | 'centerH' | 'right' | 'top' | 'middleV' | 'bottom') => {
@@ -827,7 +850,7 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
   }, [compatibilityMap]);
 
   const savedCustomBlocks = useMemo(
-    () => libraryItems.filter((i) => Array.isArray(i.ports) && i.ports.length > 0),
+    () => libraryItems.filter(isDiagramBlockLibraryItem),
     [libraryItems]
   );
 
@@ -957,16 +980,12 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    const node = activeDiagram?.nodes.find((n) => n.id === effectiveSelectedNodeIds[0]);
+                    const node = activeDiagramRef.current?.nodes.find((n) => n.id === effectiveSelectedNodeIds[0]);
                     if (!node) return;
-                    onSaveBlockToLibrary({
-                      category: 'Bloques personalizados',
-                      name: node.data.label,
-                      color: node.data.borderColor,
-                      ports: node.data.ports,
-                    });
+                    onSaveBlockToLibrary(serializeDiagramNodeToLibraryItem(node));
                   }}
                   title="Guardar bloque en biblioteca"
+                  aria-label="Guardar bloque en biblioteca"
                   className="p-1.5 rounded text-teal-400 hover:bg-teal-500/15"
                 >
                   <BookmarkPlus className="w-3.5 h-3.5" />
@@ -1037,15 +1056,23 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
                 <button
                   key={blk.id}
                   type="button"
-                  onClick={() =>
-                    handleAddNodePreset({
-                      kind: 'block',
-                      label: blk.name,
-                      color: '#1b1e23',
-                      border: blk.color || '#14b8a6',
-                      ports: (blk.ports || []).map(({ id: _id, ...rest }) => rest),
-                    })
-                  }
+                  onClick={() => {
+                    const currDiag = activeDiagramRef.current;
+                    const offset = ((currDiag?.nodes.length ?? 0) % 5) * 40;
+                    const newNode = instantiateDiagramNodeFromLibraryItem(
+                      blk,
+                      { x: 120 + offset, y: 100 + offset },
+                      createUid
+                    );
+                    updateMultiSelectedNodes([newNode.id]);
+                    updateMultiSelectedEdges([]);
+                    commitDiagramUpdater((curr) => ({
+                      ...curr,
+                      nodes: [...curr.nodes, newNode],
+                    }));
+                    onSelectNode(newNode.id);
+                    onSelectEdge(null);
+                  }}
                   className="w-full text-left rounded border border-teal-500/30 bg-teal-500/5 px-2.5 py-1.5 text-xs hover:border-teal-400 flex items-center justify-between gap-2"
                 >
                   <span className="truncate">{blk.name}</span>
@@ -1127,8 +1154,8 @@ export const DiagramEditor: React.FC<DiagramEditorProps> = ({
             onPaneClick={() => {
               onSelectNode(null);
               onSelectEdge(null);
-              setMultiSelectedNodeIds([]);
-              setMultiSelectedEdgeIds([]);
+              updateMultiSelectedNodes([]);
+              updateMultiSelectedEdges([]);
             }}
             fitView
           >

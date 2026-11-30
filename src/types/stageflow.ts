@@ -181,6 +181,7 @@ export interface DiagramNodeData extends Record<string, unknown> {
   label: string;
   kind: DiagramNodeKind;
   description: string;
+  category?: string;
   width: number;
   height: number;
   color: string;
@@ -405,6 +406,11 @@ export type LibraryCategory =
   | 'Inputs'
   | 'Riders'
   | string;
+
+export interface DiagramBlockLibraryPayload {
+  payloadKind: 'diagram-block-v1';
+  nodeData: DiagramNodeData;
+}
 
 export interface LibraryItem {
   id: string;

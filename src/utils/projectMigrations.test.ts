@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import type { StageFlowProject } from '../types/stageflow';
 import {
   CURRENT_SCHEMA_VERSION,
+  duplicateProjectRecord,
   migrateProject,
   validateAndNormalizeProjectBundle,
   validateWorkspaceBackup,
@@ -293,4 +295,444 @@ test('ProjectSaveQueue flushes pending project before switching and preserves ne
   assert.equal(await queue.flush(), true);
   assert.equal(dbStore.get('proj-A'), 'Show A newest');
   assert.equal(dbStore.get('proj-B'), 'Show B updated');
+});
+
+test('ProjectSaveQueue.deleteProject prevents deleted project resurrection when write is in-flight or queued', async () => {
+  const projA = migrateProject({ id: 'proj-del', metadata: makeMeta('Show A v1') });
+  const projB = migrateProject({ id: 'proj-stay', metadata: makeMeta('Show B v1') });
+  const dbStore = new Map<string, string>();
+  const persistedIds: string[] = [];
+  const statusEvents: string[] = [];
+  let releaseWrite!: () => void;
+  let writeStarted = false;
+  let deleterCalledBeforeWriteFinished = false;
+  let writeFinished = false;
+
+  const queue = new ProjectSaveQueue({
+    writer: async (proj) => {
+      if (proj.id === 'proj-del') {
+        writeStarted = true;
+        await new Promise<void>((resolve) => {
+          releaseWrite = resolve;
+        });
+        writeFinished = true;
+      }
+      dbStore.set(proj.id, proj.metadata.showName);
+      return proj;
+    },
+    onStatusChange: (status) => {
+      statusEvents.push(status);
+    },
+    onProjectPersisted: (saved) => {
+      persistedIds.push(saved.id);
+    },
+  });
+
+  // Start an async write for proj-del and enqueue an extra pending edit for proj-del + proj-stay
+  queue.enqueue({ ...projA, metadata: { ...projA.metadata, showName: 'Show A writing' } });
+  const flushPromise = queue.flush();
+  await Promise.resolve();
+  assert.equal(writeStarted, true);
+
+  queue.enqueue({ ...projA, metadata: { ...projA.metadata, showName: 'Show A newer pending' } });
+  queue.enqueue({ ...projB, metadata: { ...projB.metadata, showName: 'Show B newest' } });
+
+  // Delete proj-del while its first write is STILL in flight
+  const deletePromise = queue.deleteProject('proj-del', async () => {
+    if (!writeFinished) {
+      deleterCalledBeforeWriteFinished = true;
+    }
+    dbStore.delete('proj-del');
+  });
+
+  // Immediately after requesting deletion, proj-del is tombstoned and future enqueues are ignored
+  assert.equal(queue.isDeleted('proj-del'), true);
+  assert.equal(queue.hasPending('proj-del'), false);
+  assert.equal(queue.enqueue(projA, 'Zombie edit'), 0);
+
+  // Release the slow write
+  releaseWrite();
+  const [flushOk] = await Promise.all([flushPromise, deletePromise]);
+
+  assert.equal(flushOk, true);
+  assert.equal(deleterCalledBeforeWriteFinished, false);
+  // Deleted project must NOT exist in DB and must NOT trigger onProjectPersisted
+  assert.equal(dbStore.has('proj-del'), false);
+  assert.equal(persistedIds.includes('proj-del'), false);
+  // proj-stay must still persist cleanly
+  assert.equal(dbStore.get('proj-stay'), 'Show B newest');
+  assert.equal(statusEvents.includes('error'), false);
+});
+
+test('ProjectSaveQueue.deleteProject suppresses transient errors from in-flight deleted write without resurrecting', async () => {
+  const projA = migrateProject({ id: 'proj-err-del', metadata: makeMeta('Err Del') });
+  const statusEvents: string[] = [];
+  let releaseReject!: () => void;
+
+  const queue = new ProjectSaveQueue({
+    writer: async () => {
+      await new Promise<void>((resolve) => {
+        releaseReject = resolve;
+      });
+      throw new Error('Write rejected after delete');
+    },
+    onStatusChange: (status) => {
+      statusEvents.push(status);
+    },
+  });
+
+  queue.enqueue(projA);
+  const flushPromise = queue.flush();
+  await Promise.resolve();
+
+  let deletedInDb = false;
+  const delPromise = queue.deleteProject('proj-err-del', async () => {
+    deletedInDb = true;
+  });
+
+  releaseReject();
+  const [flushOk] = await Promise.all([flushPromise, delPromise]);
+
+  assert.equal(flushOk, true);
+  assert.equal(deletedInDb, true);
+  assert.equal(queue.hasPending('proj-err-del'), false);
+  assert.equal(queue.getLastError(), null);
+  assert.equal(statusEvents.includes('error'), false);
+});
+
+test('duplicateProjectRecord generates unique IDs across all entities while preserving cross-module references', () => {
+  const orig = migrateProject({
+    id: 'proj-orig',
+    archived: true,
+    metadata: makeMeta('Festival Origen'),
+    stagePlot: {
+      stageWidthMeters: 12,
+      stageDepthMeters: 8,
+      gridStepMeters: 0.5,
+      snapToGrid: true,
+      showGrid: true,
+      showRuler: true,
+      audienceSide: 'bottom',
+      stageOrientationLabel: 'PÚBLICO',
+      layers: [{ id: 'l-1', name: 'Equipos', visible: true, locked: false }],
+      shapes: [
+        {
+          id: 'shp-1',
+          kind: 'rect',
+          name: 'Stagebox 1',
+          x: 2,
+          y: 2,
+          width: 1,
+          height: 1,
+          rotation: 0,
+          fill: '#111',
+          stroke: '#14b8a6',
+          strokeWidth: 2,
+          opacity: 1,
+          fontSize: 12,
+          textColor: '#fff',
+          locked: false,
+          layerId: 'l-1',
+          linkedChannelIds: ['ch-1'],
+        },
+        {
+          id: 'shp-2',
+          kind: 'rect',
+          name: 'Mesa',
+          x: 5,
+          y: 2,
+          width: 1,
+          height: 1,
+          rotation: 0,
+          fill: '#111',
+          stroke: '#f59e0b',
+          strokeWidth: 2,
+          opacity: 1,
+          fontSize: 12,
+          textColor: '#fff',
+          locked: false,
+          layerId: 'l-1',
+        },
+      ],
+      connections: [
+        {
+          id: 'sc-1',
+          fromShapeId: 'shp-1',
+          toShapeId: 'shp-2',
+          cableType: 'CAT6',
+          label: 'AES50',
+          color: '#14b8a6',
+          dashed: false,
+          isArrow: true,
+        },
+      ],
+    },
+    diagrams: [
+      {
+        id: 'diag-orig',
+        name: 'Audio Principal',
+        nodes: [
+          {
+            id: 'dn-1',
+            position: { x: 100, y: 100 },
+            data: {
+              label: 'SB1',
+              description: 'Stagebox',
+              kind: 'stagebox',
+              color: '#111',
+              borderColor: '#14b8a6',
+              width: 200,
+              height: 100,
+              ports: [{ id: 'p-1', name: 'Out 1', direction: 'out', connectorType: 'XLR', signalType: 'audio-mic' }],
+            },
+          },
+          {
+            id: 'dn-2',
+            position: { x: 400, y: 100 },
+            data: {
+              label: 'FOH',
+              description: 'Console',
+              kind: 'console',
+              color: '#111',
+              borderColor: '#f59e0b',
+              width: 200,
+              height: 100,
+              ports: [{ id: 'p-2', name: 'In 1', direction: 'in', connectorType: 'XLR', signalType: 'audio-mic' }],
+            },
+          },
+        ],
+        edges: [
+          {
+            id: 'e-1',
+            source: 'dn-1',
+            target: 'dn-2',
+            sourceHandle: 'p-1',
+            targetHandle: 'p-2',
+            data: {
+              sourcePortId: 'p-1',
+              targetPortId: 'p-2',
+              signalType: 'audio-mic',
+              cableType: 'XLR',
+              channel: '1',
+              lengthMeters: 15,
+              color: '#14b8a6',
+              direction: 'uni',
+              routeType: 'bezier',
+              label: 'Ch 1',
+              notes: '',
+            },
+          },
+        ],
+      },
+    ],
+    activeDiagramId: 'diag-orig',
+    inputList: [
+      {
+        id: 'ch-1',
+        rowType: 'channel',
+        ch: '1',
+        instrument: 'Voz',
+        musician: 'Ana',
+        micBrand: 'Shure',
+        model: 'SM58',
+        micType: 'Dinámico',
+        di: '',
+        stand: 'Jirafa',
+        connection: 'SB-01',
+        phantom48v: false,
+        stagePosition: 'Centro',
+        monitor: 'M1',
+        notes: '',
+        linkedStageShapeId: 'shp-1',
+        linkedDiagramNodeId: 'dn-1',
+        linkedPortId: 'p-1',
+      },
+    ],
+    inventory: [
+      {
+        id: 'mat-1',
+        name: 'SM58',
+        model: 'SM58',
+        category: 'Microfonía',
+        neededQty: 4,
+        availableQty: 4,
+        supplier: 'Empresa',
+        unitPrice: 15,
+        ownership: 'rented',
+        status: 'Confirmado',
+        notes: '',
+      },
+    ],
+    budget: [
+      {
+        id: 'bud-1',
+        concept: 'Alquiler SM58',
+        category: 'Material',
+        quantity: 4,
+        unitPrice: 15,
+        taxRate: 21,
+        linkedMaterialId: 'mat-1',
+        notes: '',
+      },
+    ],
+  });
+
+  let seq = 1;
+  const dup = duplicateProjectRecord(orig, (prefix) => `${prefix}-copy-${seq++}`);
+
+  assert.notEqual(dup.id, orig.id);
+  assert.equal(dup.archived, false);
+  assert.equal(dup.metadata.showName, 'Festival Origen (Copia)');
+  assert.equal(dup.schemaVersion, CURRENT_SCHEMA_VERSION);
+
+  // Stage plot IDs remapped cleanly
+  const dupLayerId = dup.stagePlot.layers[0].id;
+  const dupShp1 = dup.stagePlot.shapes[0];
+  const dupShp2 = dup.stagePlot.shapes[1];
+  assert.notEqual(dupLayerId, 'l-1');
+  assert.notEqual(dupShp1.id, 'shp-1');
+  assert.equal(dupShp1.layerId, dupLayerId);
+  assert.equal(dup.stagePlot.connections[0].fromShapeId, dupShp1.id);
+  assert.equal(dup.stagePlot.connections[0].toShapeId, dupShp2.id);
+
+  // Diagram IDs & edges remapped cleanly
+  assert.notEqual(dup.diagrams[0].id, 'diag-orig');
+  assert.equal(dup.activeDiagramId, dup.diagrams[0].id);
+  const dupN1 = dup.diagrams[0].nodes[0];
+  const dupN2 = dup.diagrams[0].nodes[1];
+  const dupP1 = dupN1.data.ports[0].id;
+  const dupP2 = dupN2.data.ports[0].id;
+  assert.notEqual(dupN1.id, 'dn-1');
+  assert.notEqual(dupP1, 'p-1');
+  assert.equal(dup.diagrams[0].edges[0].source, dupN1.id);
+  assert.equal(dup.diagrams[0].edges[0].target, dupN2.id);
+  assert.equal(dup.diagrams[0].edges[0].sourceHandle, dupP1);
+  assert.equal(dup.diagrams[0].edges[0].targetHandle, dupP2);
+  assert.equal(dup.diagrams[0].edges[0].data.sourcePortId, dupP1);
+  assert.equal(dup.diagrams[0].edges[0].data.targetPortId, dupP2);
+
+  // Cross-module links updated to duplicated IDs
+  const dupRow = dup.inputList[0];
+  assert.notEqual(dupRow.id, 'ch-1');
+  assert.equal(dupShp1.linkedChannelIds?.[0], dupRow.id);
+  assert.equal(dupRow.linkedStageShapeId, dupShp1.id);
+  assert.equal(dupRow.linkedDiagramNodeId, dupN1.id);
+  assert.equal(dupRow.linkedPortId, dupP1);
+  assert.equal(dup.budget[0].linkedMaterialId, dup.inventory[0].id);
+
+  // Original remains untouched
+  assert.equal(orig.archived, true);
+  assert.equal(orig.inputList[0].linkedStageShapeId, 'shp-1');
+});
+
+test('migrateProject v3 and validateWorkspaceBackup preserve rowType section and customFields across inputList and templates', () => {
+  const legacyV2 = {
+    id: 'proj-sec-v2',
+    schemaVersion: 2,
+    metadata: makeMeta('Show Secciones'),
+    stagePlot: { shapes: [] },
+    inputList: [
+      {
+        id: 'sec-1',
+        rowType: 'section' as const,
+        ch: '',
+        instrument: 'BATERÍA',
+        musician: '',
+        micBrand: '',
+        model: '',
+        micType: '',
+        di: '',
+        stand: '',
+        connection: '',
+        phantom48v: false,
+        stagePosition: '',
+        monitor: '',
+        notes: '',
+      },
+      {
+        id: 'ch-1',
+        rowType: 'channel' as const,
+        ch: '1',
+        instrument: 'Kick In',
+        musician: 'Carlos',
+        micBrand: 'Shure',
+        model: 'Beta 91A',
+        micType: 'Condensador',
+        di: '',
+        stand: 'Interior',
+        connection: 'SB1-01',
+        phantom48v: true,
+        stagePosition: 'Centro',
+        monitor: 'M4',
+        notes: 'Gate',
+        customFields: { Subsnake: 'A-01', Color: 'Rojo' },
+      },
+    ],
+    inputListTemplates: [
+      {
+        id: 'tpl-1',
+        name: 'Kit Batería',
+        rows: [
+          {
+            rowType: 'section' as const,
+            ch: '',
+            instrument: 'PERCUSIÓN',
+            musician: '',
+            micBrand: '',
+            model: '',
+            micType: '',
+            di: '',
+            stand: '',
+            connection: '',
+            phantom48v: true,
+            stagePosition: '',
+            monitor: '',
+            notes: '',
+          },
+          {
+            rowType: 'channel' as const,
+            ch: '2',
+            instrument: 'Snare Top',
+            musician: 'Carlos',
+            micBrand: 'Shure',
+            model: 'SM57',
+            micType: 'Dinámico',
+            di: '',
+            stand: 'Pinza',
+            connection: 'SB1-02',
+            phantom48v: false,
+            stagePosition: 'Centro',
+            monitor: 'M4',
+            notes: '',
+            customFields: { Subsnake: 'A-02' },
+          },
+        ],
+      },
+    ],
+  };
+
+  const migrated = migrateProject(legacyV2 as unknown as Partial<StageFlowProject>);
+  assert.equal(migrated.schemaVersion, 3);
+  assert.equal(migrated.inputList[0].rowType, 'section');
+  assert.equal(migrated.inputList[0].ch, '');
+  assert.equal(migrated.inputList[0].phantom48v, false);
+  assert.equal(migrated.inputList[1].rowType, 'channel');
+  assert.deepEqual(migrated.inputList[1].customFields, { Subsnake: 'A-01', Color: 'Rojo' });
+  assert.ok(migrated.inputListCustomColumns.includes('Subsnake'));
+  assert.ok(migrated.inputListCustomColumns.includes('Color'));
+
+  // Template rows also preserve section & clear phantom48v on section rows
+  assert.equal(migrated.inputListTemplates[0].rows[0].rowType, 'section');
+  assert.equal(migrated.inputListTemplates[0].rows[0].phantom48v, false);
+  assert.equal(migrated.inputListTemplates[0].rows[1].customFields?.Subsnake, 'A-02');
+
+  // Workspace backup round-trip preserves v3 section rows & custom fields
+  const backupResult = validateWorkspaceBackup({
+    format: 'stageflow-workspace-backup-v1',
+    projects: [legacyV2],
+    libraries: [],
+  });
+  assert.equal(backupResult.valid, true);
+  assert.equal(backupResult.projects[0].inputList[0].rowType, 'section');
+  assert.equal(backupResult.projects[0].inputList[1].customFields?.Color, 'Rojo');
 });

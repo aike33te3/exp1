@@ -1,6 +1,10 @@
 import type {
+  DiagramBlockLibraryPayload,
   DiagramDocument,
+  DiagramEdgeRecord,
+  DiagramNodeData,
   DiagramNodeRecord,
+  LibraryItem,
 } from '../types/stageflow';
 
 export type DiagramAlignMode = 'left' | 'centerH' | 'right' | 'top' | 'middleV' | 'bottom';
@@ -130,28 +134,175 @@ export function distributeDiagramNodes(
 export function duplicateDiagramNodes(
   nodes: DiagramNodeRecord[],
   selectedNodeIds: string[],
-  uidFn: (prefix: string) => string
-): { nextNodes: DiagramNodeRecord[]; createdIds: string[] } {
+  uidFn: (prefix: string) => string,
+  edges: DiagramEdgeRecord[] = []
+): {
+  nextNodes: DiagramNodeRecord[];
+  nextEdges: DiagramEdgeRecord[];
+  createdIds: string[];
+  createdEdgeIds: string[];
+} {
   const selSet = new Set(selectedNodeIds);
   const sources = nodes.filter((n) => selSet.has(n.id));
-  if (sources.length === 0) return { nextNodes: nodes, createdIds: [] };
+  if (sources.length === 0) {
+    return { nextNodes: nodes, nextEdges: edges, createdIds: [], createdEdgeIds: [] };
+  }
 
-  const created: DiagramNodeRecord[] = sources.map((orig) => ({
-    id: uidFn('dnode'),
-    position: { x: orig.position.x + 45, y: orig.position.y + 45 },
-    data: {
-      ...orig.data,
-      label: `${orig.data.label} (Copia)`,
-      ports: (orig.data.ports || []).map((p) => ({
-        ...p,
-        id: uidFn('port'),
-        customProperties: p.customProperties ? { ...p.customProperties } : undefined,
-      })),
-    },
-  }));
+  const nodeIdMap = new Map<string, string>();
+  const portIdMap = new Map<string, string>();
+
+  const createdNodes: DiagramNodeRecord[] = sources.map((orig) => {
+    const newNodeId = uidFn('dnode');
+    nodeIdMap.set(orig.id, newNodeId);
+    const clonedData = structuredClone(orig.data);
+    return {
+      id: newNodeId,
+      position: { x: orig.position.x + 45, y: orig.position.y + 45 },
+      data: {
+        ...clonedData,
+        label: `${clonedData.label} (Copia)`,
+        ports: (clonedData.ports || []).map((p) => {
+          const newPortId = uidFn('port');
+          portIdMap.set(p.id, newPortId);
+          return {
+            ...p,
+            id: newPortId,
+            customProperties: p.customProperties ? { ...p.customProperties } : undefined,
+          };
+        }),
+      },
+    };
+  });
+
+  const createdEdges: DiagramEdgeRecord[] = edges
+    .filter((e) => nodeIdMap.has(e.source) && nodeIdMap.has(e.target))
+    .map((origEdge) => {
+      const clonedData = structuredClone(origEdge.data);
+      const nextSourcePort = clonedData.sourcePortId
+        ? portIdMap.get(clonedData.sourcePortId) ?? clonedData.sourcePortId
+        : '';
+      const nextTargetPort = clonedData.targetPortId
+        ? portIdMap.get(clonedData.targetPortId) ?? clonedData.targetPortId
+        : '';
+      return {
+        id: uidFn('edge'),
+        source: nodeIdMap.get(origEdge.source)!,
+        target: nodeIdMap.get(origEdge.target)!,
+        sourceHandle: origEdge.sourceHandle
+          ? portIdMap.get(origEdge.sourceHandle) ?? origEdge.sourceHandle
+          : undefined,
+        targetHandle: origEdge.targetHandle
+          ? portIdMap.get(origEdge.targetHandle) ?? origEdge.targetHandle
+          : undefined,
+        data: {
+          ...clonedData,
+          sourcePortId: nextSourcePort,
+          targetPortId: nextTargetPort,
+        },
+      };
+    });
 
   return {
-    nextNodes: [...nodes, ...created],
-    createdIds: created.map((c) => c.id),
+    nextNodes: [...nodes, ...createdNodes],
+    nextEdges: [...edges, ...createdEdges],
+    createdIds: createdNodes.map((c) => c.id),
+    createdEdgeIds: createdEdges.map((e) => e.id),
+  };
+}
+
+function isDiagramBlockPayload(payload: unknown): payload is DiagramBlockLibraryPayload {
+  return Boolean(
+    payload &&
+      typeof payload === 'object' &&
+      (payload as Partial<DiagramBlockLibraryPayload>).payloadKind === 'diagram-block-v1' &&
+      (payload as Partial<DiagramBlockLibraryPayload>).nodeData &&
+      typeof (payload as Partial<DiagramBlockLibraryPayload>).nodeData === 'object'
+  );
+}
+
+export function isDiagramBlockLibraryItem(item: LibraryItem): boolean {
+  if (item.category === 'Plantillas') return false;
+  if (isDiagramBlockPayload(item.payload)) return true;
+  return Array.isArray(item.ports) && (item.ports.length > 0 || item.category === 'Bloques personalizados');
+}
+
+export function serializeDiagramNodeToLibraryItem(
+  node: DiagramNodeRecord,
+  options?: { category?: string; name?: string }
+): Omit<LibraryItem, 'id' | 'createdAt'> {
+  const clonedData: DiagramNodeData = structuredClone(node.data);
+  const resolvedName = (options?.name ?? clonedData.label).trim() || 'Bloque personalizado';
+  const resolvedCategory = (options?.category ?? clonedData.category ?? 'Bloques personalizados').trim() || 'Bloques personalizados';
+  const normalizedData: DiagramNodeData = {
+    ...clonedData,
+    label: resolvedName,
+    category: resolvedCategory,
+    groupId: undefined,
+  };
+  const payload: DiagramBlockLibraryPayload = {
+    payloadKind: 'diagram-block-v1',
+    nodeData: normalizedData,
+  };
+
+  return {
+    category: resolvedCategory,
+    name: resolvedName,
+    color: normalizedData.borderColor || '#14b8a6',
+    notes: normalizedData.description || undefined,
+    ports: structuredClone(normalizedData.ports || []),
+    payload,
+  };
+}
+
+export function instantiateDiagramNodeFromLibraryItem(
+  item: LibraryItem,
+  position: { x: number; y: number },
+  uidFn: (prefix: string) => string
+): DiagramNodeRecord {
+  if (isDiagramBlockPayload(item.payload)) {
+    const baseData = structuredClone(item.payload.nodeData);
+    const ports = (baseData.ports || []).map((p) => ({
+      ...p,
+      id: uidFn('port'),
+      customProperties: p.customProperties ? { ...p.customProperties } : undefined,
+    }));
+    return {
+      id: uidFn('dnode'),
+      position: { ...position },
+      data: {
+        ...baseData,
+        label: item.name || baseData.label,
+        category: baseData.category || item.category,
+        description: baseData.description ?? item.notes ?? '',
+        kind: baseData.kind || 'block',
+        width: Number.isFinite(baseData.width) && baseData.width > 0 ? baseData.width : 220,
+        height: Number.isFinite(baseData.height) && baseData.height > 0 ? baseData.height : 120,
+        color: baseData.color || '#1b1e23',
+        borderColor: baseData.borderColor || item.color || '#14b8a6',
+        ports,
+      },
+    };
+  }
+
+  // Backward-compatible fallback for legacy saved library blocks
+  const ports = (item.ports || []).map((p) => ({
+    ...structuredClone(p),
+    id: uidFn('port'),
+    customProperties: p.customProperties ? { ...p.customProperties } : undefined,
+  }));
+  return {
+    id: uidFn('dnode'),
+    position: { ...position },
+    data: {
+      label: item.name,
+      kind: 'block',
+      description: item.notes ?? '',
+      category: item.category,
+      width: 220,
+      height: 120,
+      color: '#1b1e23',
+      borderColor: item.color || '#14b8a6',
+      ports,
+    },
   };
 }

@@ -55,6 +55,7 @@ import type {
 } from './types/stageflow';
 import { validateProjectBundle } from './utils/calculations';
 import { downloadTextFile } from './utils/exporters';
+import { duplicateProjectRecord } from './utils/projectMigrations';
 import {
   createEmptyHistory,
   ProjectSaveQueue,
@@ -120,7 +121,10 @@ export default function App() {
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const saveTimerRef = useRef<number | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
   const activeProjectRef = useRef<StageFlowProject | null>(null);
+  const projectsRef = useRef<StageFlowProject[]>([]);
+  const settingsRef = useRef<AppSettings>(settings);
   const autosaveEnabledRef = useRef<boolean>(true);
   const activeModuleRef = useRef<ModuleId>('home');
   const saveStateRef = useRef<'saved' | 'saving' | 'dirty' | 'error'>('saved');
@@ -152,16 +156,29 @@ export default function App() {
   }, [activeProject]);
 
   useEffect(() => {
+    projectsRef.current = projects;
+  }, [projects]);
+
+  useEffect(() => {
+    settingsRef.current = settings;
     autosaveEnabledRef.current = settings.autosaveEnabled;
-  }, [settings.autosaveEnabled]);
+  }, [settings]);
 
   useEffect(() => {
     activeModuleRef.current = activeModule;
   }, [activeModule]);
 
   const loadWorkspace = useCallback(async () => {
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    saveQueueRef.current?.resetAll();
     const data = await initializeDatabaseIfEmpty();
+    settingsRef.current = data.settings;
+    autosaveEnabledRef.current = data.settings.autosaveEnabled;
     setSettings(data.settings);
+    projectsRef.current = data.projects;
     setProjects(data.projects);
     setLibraries(data.libraries);
     const preferred =
@@ -169,6 +186,10 @@ export default function App() {
     setActiveProject(preferred);
     activeProjectRef.current = preferred;
     setHistory(createEmptyHistory());
+    setSelectedStageShapeIds([]);
+    setSelectedStageConnId(null);
+    setSelectedDiagramNodeId(null);
+    setSelectedDiagramEdgeId(null);
     saveStateRef.current = 'saved';
     setSaveState('saved');
     setSaveErrorMsg(null);
@@ -191,11 +212,18 @@ export default function App() {
   }, [settings.theme, settings.uiLanguage]);
 
   const showToast = (msg: string) => {
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+    }
     setToastMessage(msg);
-    window.setTimeout(() => setToastMessage((cur) => (cur === msg ? null : cur)), 3200);
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastMessage((cur) => (cur === msg ? null : cur));
+      toastTimerRef.current = null;
+    }, 3200);
   };
 
   const persistSettings = async (next: AppSettings) => {
+    settingsRef.current = next;
     autosaveEnabledRef.current = next.autosaveEnabled;
     setSettings(next);
     await db.settings.put(next);
@@ -352,7 +380,7 @@ export default function App() {
       return;
     }
     const freshFromDb = await db.projects.get(id);
-    const target = freshFromDb ?? projects.find((p) => p.id === id);
+    const target = freshFromDb ?? projectsRef.current.find((p) => p.id === id);
     if (!target) return;
     activeProjectRef.current = target;
     setActiveProject(target);
@@ -364,7 +392,7 @@ export default function App() {
     setSelectedStageConnId(null);
     setSelectedDiagramNodeId(null);
     setSelectedDiagramEdgeId(null);
-    await persistSettings({ ...settings, lastActiveProjectId: id });
+    await persistSettings({ ...settingsRef.current, lastActiveProjectId: id });
   };
 
   const handleCreateFromTemplate = async (templateId: string) => {
@@ -377,64 +405,125 @@ export default function App() {
     const newProj = tpl.build();
     await saveProjectToDB(newProj);
     await saveProjectRevision(newProj, `Creado desde plantilla: ${tpl.name}`);
-    setProjects((prev) => [newProj, ...prev]);
+    const nextList = [newProj, ...projectsRef.current];
+    projectsRef.current = nextList;
+    setProjects(nextList);
     activeProjectRef.current = newProj;
     setActiveProject(newProj);
     setHistory(createEmptyHistory());
+    setSelectedStageShapeIds([]);
+    setSelectedStageConnId(null);
+    setSelectedDiagramNodeId(null);
+    setSelectedDiagramEdgeId(null);
     saveStateRef.current = 'saved';
     setSaveState('saved');
-    await persistSettings({ ...settings, lastActiveProjectId: newProj.id });
+    setSaveErrorMsg(null);
+    await persistSettings({ ...settingsRef.current, lastActiveProjectId: newProj.id });
     setActiveModule('projects');
     showToast(`Proyecto "${newProj.metadata.showName}" creado.`);
   };
 
   const handleDuplicateProject = async (id: string) => {
-    await flushPendingSave();
-    const orig = (await db.projects.get(id)) ?? projects.find((p) => p.id === id);
+    const ok = await flushPendingSave();
+    if (!ok) {
+      showToast('Error al guardar cambios pendientes antes de duplicar el proyecto.');
+      return;
+    }
+    const orig = (await db.projects.get(id)) ?? projectsRef.current.find((p) => p.id === id);
     if (!orig) return;
-    const copy: StageFlowProject = {
-      ...structuredClone(orig),
-      id: createUid('proj'),
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-      metadata: {
-        ...orig.metadata,
-        showName: `${orig.metadata.showName} (Copia)`,
-      },
-    };
-    await saveProjectToDB(copy);
-    setProjects((prev) => [copy, ...prev]);
-    activeProjectRef.current = copy;
-    setActiveProject(copy);
+    const copy = duplicateProjectRecord(orig, createUid);
+    const savedCopy = await saveProjectToDB(copy);
+    await saveProjectRevision(savedCopy, `Duplicado desde "${orig.metadata.showName}"`);
+    const nextList = [savedCopy, ...projectsRef.current];
+    projectsRef.current = nextList;
+    setProjects(nextList);
+    activeProjectRef.current = savedCopy;
+    setActiveProject(savedCopy);
+    setHistory(createEmptyHistory());
+    setSelectedStageShapeIds([]);
+    setSelectedStageConnId(null);
+    setSelectedDiagramNodeId(null);
+    setSelectedDiagramEdgeId(null);
+    saveStateRef.current = 'saved';
+    setSaveState('saved');
+    setSaveErrorMsg(null);
+    await persistSettings({ ...settingsRef.current, lastActiveProjectId: savedCopy.id });
     showToast('Proyecto duplicado.');
   };
 
   const handleDeleteProject = async (id: string) => {
-    if (projects.length <= 1) return;
-    saveQueueRef.current?.clearForProject(id);
-    await db.projects.delete(id);
-    await db.revisions.where('projectId').equals(id).delete();
-    const remaining = projects.filter((p) => p.id !== id);
+    if (projectsRef.current.length <= 1) return;
+    const wasActive = activeProjectRef.current?.id === id;
+    if (wasActive && saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+
+    const doDbDelete = async () => {
+      await db.projects.delete(id);
+      await db.revisions.where('projectId').equals(id).delete();
+    };
+    if (saveQueueRef.current) {
+      await saveQueueRef.current.deleteProject(id, doDbDelete);
+    } else {
+      await doDbDelete();
+    }
+
+    const remaining = projectsRef.current.filter((p) => p.id !== id);
+    projectsRef.current = remaining;
     setProjects(remaining);
-    if (activeProject?.id === id && remaining[0]) {
-      activeProjectRef.current = remaining[0];
-      setActiveProject(remaining[0]);
-      await persistSettings({ ...settings, lastActiveProjectId: remaining[0].id });
+
+    if (wasActive) {
+      const candidate = remaining.find((p) => !p.archived) ?? remaining[0];
+      if (candidate) {
+        const freshNext = (await db.projects.get(candidate.id)) ?? candidate;
+        activeProjectRef.current = freshNext;
+        setActiveProject(freshNext);
+        setHistory(createEmptyHistory());
+        setSelectedStageShapeIds([]);
+        setSelectedStageConnId(null);
+        setSelectedDiagramNodeId(null);
+        setSelectedDiagramEdgeId(null);
+        saveStateRef.current = 'saved';
+        setSaveState('saved');
+        setSaveErrorMsg(null);
+        await persistSettings({ ...settingsRef.current, lastActiveProjectId: freshNext.id });
+      }
+    } else if (settingsRef.current.lastActiveProjectId === id) {
+      const fallbackId = activeProjectRef.current?.id ?? remaining[0]?.id;
+      if (fallbackId) {
+        await persistSettings({ ...settingsRef.current, lastActiveProjectId: fallbackId });
+      }
     }
     showToast('Proyecto eliminado.');
   };
 
   const handleToggleArchive = async (id: string) => {
-    const target = projects.find((p) => p.id === id);
+    const ok = await flushPendingSave();
+    if (!ok) {
+      showToast('Error al guardar cambios pendientes antes de archivar.');
+      return;
+    }
+    const target = (await db.projects.get(id)) ?? projectsRef.current.find((p) => p.id === id);
     if (!target) return;
     const updated = { ...target, archived: !target.archived, updatedAt: Date.now() };
     await db.projects.put(updated);
-    setProjects((prev) => prev.map((p) => (p.id === id ? updated : p)));
-    if (activeProject?.id === id) setActiveProject(updated);
+    const nextList = projectsRef.current.map((p) => (p.id === id ? updated : p));
+    projectsRef.current = nextList;
+    setProjects(nextList);
+    if (activeProjectRef.current?.id === id) {
+      activeProjectRef.current = updated;
+      setActiveProject(updated);
+    }
   };
 
   const handleImportProjectFile = async (file: File) => {
     try {
+      const ok = await flushPendingSave();
+      if (!ok) {
+        showToast('Error al guardar cambios pendientes antes de importar el proyecto.');
+        return;
+      }
       const parsed = JSON.parse(await file.text());
       const check = validateProjectBundle(parsed);
       if (!check.valid || !check.project) {
@@ -446,10 +535,22 @@ export default function App() {
         id: createUid('proj'),
         updatedAt: Date.now(),
       };
-      await db.projects.put(imported);
-      setProjects((prev) => [imported, ...prev]);
-      setActiveProject(imported);
-      showToast(`Proyecto "${imported.metadata.showName}" importado correctamente.`);
+      const savedImported = await saveProjectToDB(imported);
+      const nextList = [savedImported, ...projectsRef.current];
+      projectsRef.current = nextList;
+      setProjects(nextList);
+      activeProjectRef.current = savedImported;
+      setActiveProject(savedImported);
+      setHistory(createEmptyHistory());
+      setSelectedStageShapeIds([]);
+      setSelectedStageConnId(null);
+      setSelectedDiagramNodeId(null);
+      setSelectedDiagramEdgeId(null);
+      saveStateRef.current = 'saved';
+      setSaveState('saved');
+      setSaveErrorMsg(null);
+      await persistSettings({ ...settingsRef.current, lastActiveProjectId: savedImported.id });
+      showToast(`Proyecto "${savedImported.metadata.showName}" importado correctamente.`);
     } catch {
       showToast('No se pudo leer el archivo JSON.');
     }
@@ -734,6 +835,7 @@ export default function App() {
                 onDeleteProject={handleDeleteProject}
                 onToggleArchive={handleToggleArchive}
                 onImportProjectFile={handleImportProjectFile}
+                onFlushPendingSave={flushPendingSave}
                 onReloadWorkspace={loadWorkspace}
               />
             )}

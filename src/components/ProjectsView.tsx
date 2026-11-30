@@ -31,6 +31,7 @@ interface ProjectsViewProps {
   onDeleteProject: (id: string) => void;
   onToggleArchive: (id: string) => void;
   onImportProjectFile: (file: File) => void;
+  onFlushPendingSave?: () => Promise<boolean>;
   onReloadWorkspace: () => void;
 }
 
@@ -45,6 +46,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
   onDeleteProject,
   onToggleArchive,
   onImportProjectFile,
+  onFlushPendingSave,
   onReloadWorkspace,
 }) => {
   const [search, setSearch] = useState('');
@@ -91,6 +93,13 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
   };
 
   const handleBackupWorkspace = async () => {
+    if (onFlushPendingSave) {
+      const ok = await onFlushPendingSave();
+      if (!ok) {
+        setStatusMsg('No se pudieron guardar los cambios pendientes antes del backup.');
+        return;
+      }
+    }
     const json = await exportFullWorkspaceBackup();
     downloadTextFile(json, `StageFlow_Backup_${new Date().toISOString().slice(0, 10)}.json`);
     setStatusMsg(ca ? 'Còpia de seguretat completa exportada.' : 'Copia de seguridad completa exportada.');
